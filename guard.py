@@ -29,6 +29,38 @@ What it does, in one place:
                                      audit, auth, policy, approvals and
                                      idempotency state; optional password
                                      encryption; pre-restore safety backup)
+ 18. Multi-user RBAC + tenants      (viewer/support/operator/admin users,
+                                     tenant-isolated audit/dashboard,
+                                     one-time password-reset tokens)
+ 19. Plan limits + expiry           (manual activation, usage/user limits,
+                                     expired paid plan falls back to Free)
+ 20. Retention + reports            (audit retention rotation, tenant data
+                                     deletion, JSON/HTML security report)
+ 21. Live Events console            (outcome/date/search filters, detail
+                                     inspection, pagination, CSV/JSON export,
+                                     hash-chain verify + tamper alert,
+                                     repeated-failed-login alert, masked
+                                     identifiers; secrets never audit-logged)
+ 22. Agent registry + alert center  (register/enable/disable/pause agents
+                                     with per-agent permissions; severity
+                                     alerts with acknowledge/resolve)
+ 23. Custom roles + policy versions (granular custom roles, policy test,
+                                     version history and safe rollback)
+ 24. Approval expiry + separation   (24h expiry, no self-approval,
+     of duties                       approval history)
+ 25. Scheduled backups + history    (interval schedule while server runs,
+                                     backup history; manual backup/restore)
+ 26. Overview risk + scanner history(system risk score, agent risk
+                                     distribution, input/output scan history)
+ 27. Universal API v1 + SDKs        (versioned REST gateway, scoped /
+     expiring / rotatable API keys, ALLOW-REVIEW-BLOCK secure execution
+     grants, Integrations + Developer Portal, Python + JS/TS SDK folders)
+ 28. Organizations / workspaces     (organization -> workspaces, where a
+     workspace is a tenant; usage + latency tracking per API key)
+ 29. Paddle Billing subscriptions   (Free/Pro/Agency/Enterprise, hosted
+     checkout via backend transaction, signed + idempotent webhooks;
+     activation ONLY from a verified webhook; clear not-configured
+     state when Paddle env vars are absent — no fake payments)
 
 Run:
   python3 guard.py scan "text to check"
@@ -37,7 +69,7 @@ Run:
   python3 guard.py check-action --role support --action send_email
   python3 guard.py serve --port 8765      # login + console + JSON API
   python3 guard.py set-password           # set/change the admin password
-  python3 guard.py set-plan pro           # free | pro | agency
+  python3 guard.py set-plan pro           # manual override: free|pro|agency|enterprise
   python3 guard.py audit                  # security self-audit
   python3 guard.py api-key create --name n8n
   python3 guard.py pause support-agent    # kill switch (or: pause --all)
@@ -50,6 +82,8 @@ Run:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import csv
 import io
 import base64
 import binascii
@@ -72,7 +106,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
-VERSION = "1.7.0"
+VERSION = "4.0.0"
 HERE = Path(__file__).resolve().parent
 
 # ---------------------------------------------------------------- findings
@@ -386,13 +420,27 @@ def scan_urls(text: str, allowlist=None) -> list:
 
 # ------------------------------------------------------------ combined scan
 
+
+def _policy_defaults():
+    return {"block_phrases": [], "allow_phrases": [], "paused_agents": [],
+            "pause_all": False, "agents": {}, "alerts": {},
+            "custom_roles": {}, "policy_version": 0, "policy_versions": [],
+            "backup_schedule": {"enabled": False, "interval_hours": 24,
+                                "last_run": None, "next_run": None},
+            "backup_history": [], "organizations": {}, "integrations": {},
+            "executions": {}}
+
 class PolicyStore:
-    """Custom block/allow phrases + paused agents (kill switch), on disk."""
+    """Persistent policy state: phrases, kill switch, agent registry,
+    alert acknowledgement state, custom roles, policy versions/rollback
+    and backup schedule/history. Stored in guard_policy.json so it is
+    included in verified backups. All mutations are versioned."""
     def __init__(self, path=None):
         self.path = Path(path) if path else HERE / "guard_policy.json"
-        self.data = {"block_phrases": [], "allow_phrases": [],
-                     "paused_agents": [], "pause_all": False}
-        self._lock = threading.Lock()
+        self.data = _policy_defaults()
+        self._lock = threading.RLock()
+        self._load()
+    def _load(self):
         if self.path.exists():
             try:
                 loaded = json.loads(self.path.read_text())
@@ -400,43 +448,310 @@ class PolicyStore:
                     self.data.update(loaded)
             except (ValueError, OSError):
                 pass
+        for k, v in _policy_defaults().items():
+            self.data.setdefault(k, v)
     def _save(self):
-        self.path.write_text(json.dumps(self.data, indent=2))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2, default=str))
+        os.replace(tmp, self.path)
+        try: os.chmod(self.path, 0o600)
+        except OSError: pass
     def reload(self):
-        self.data = {"block_phrases": [], "allow_phrases": [],
-                     "paused_agents": [], "pause_all": False}
-        if self.path.exists():
-            try:
-                loaded = json.loads(self.path.read_text())
-                if isinstance(loaded, dict):
-                    self.data.update(loaded)
-            except (ValueError, OSError):
-                pass
-        return self.data
-    def add_block_phrase(self, phrase):
-        phrase = (phrase or "").strip()[:200]
-        if phrase and phrase.lower() not in [x.lower() for x in self.data["block_phrases"]]:
-            with self._lock:
-                self.data["block_phrases"].append(phrase); self._save()
-        return self.data["block_phrases"]
-    def add_allow_phrase(self, phrase):
-        phrase = (phrase or "").strip()[:200]
-        if phrase and phrase.lower() not in [x.lower() for x in self.data["allow_phrases"]]:
-            with self._lock:
-                self.data["allow_phrases"].append(phrase); self._save()
-        return self.data["allow_phrases"]
-    def set_paused(self, agent=None, paused=True, all_agents=False):
         with self._lock:
+            self.data = _policy_defaults(); self._load(); return self.data
+    def _snapshot_locked(self, note, actor="admin"):
+        self.data["policy_version"] = int(self.data.get("policy_version") or 0) + 1
+        state = {k: json.loads(json.dumps(self.data.get(k), default=str))
+                 for k in ("block_phrases", "allow_phrases", "paused_agents",
+                           "pause_all", "agents", "custom_roles")}
+        versions = self.data.setdefault("policy_versions", [])
+        versions.append({"version": self.data["policy_version"],
+                         "ts": int(time.time()), "actor": str(actor)[:60],
+                         "note": str(note)[:200], "state": state})
+        del versions[:-50]
+    def _mutate(self, note, actor, fn):
+        with self._lock:
+            out = fn(); self._snapshot_locked(note, actor); self._save(); return out
+    # ---- phrases / kill switch (original behaviour preserved)
+    def add_block_phrase(self, phrase, actor="admin"):
+        phrase = (phrase or "").strip()[:200]
+        def fn():
+            if phrase and phrase.lower() not in [x.lower() for x in self.data["block_phrases"]]:
+                self.data["block_phrases"].append(phrase)
+            return self.data["block_phrases"]
+        return self._mutate(f"block phrase added: {phrase[:60]}", actor, fn) if phrase else self.data["block_phrases"]
+    def add_allow_phrase(self, phrase, actor="admin"):
+        phrase = (phrase or "").strip()[:200]
+        def fn():
+            if phrase and phrase.lower() not in [x.lower() for x in self.data["allow_phrases"]]:
+                self.data["allow_phrases"].append(phrase)
+            return self.data["allow_phrases"]
+        return self._mutate(f"allow phrase added: {phrase[:60]}", actor, fn) if phrase else self.data["allow_phrases"]
+    def set_paused(self, agent=None, paused=True, all_agents=False, actor="admin"):
+        def fn():
             if all_agents:
                 self.data["pause_all"] = bool(paused)
             elif agent:
                 cur = set(self.data.get("paused_agents") or [])
                 (cur.add if paused else cur.discard)(agent)
                 self.data["paused_agents"] = sorted(cur)
-            self._save()
-        return self.data
+                for rec in (self.data.get("agents") or {}).values():
+                    if rec.get("name") == agent and rec.get("status") != "disabled":
+                        rec["status"] = "paused" if paused else "enabled"
+                        rec["updated_at"] = int(time.time())
+            return self.data
+        return self._mutate("kill switch updated", actor, fn)
     def is_paused(self, agent):
-        return bool(self.data.get("pause_all")) or agent in (self.data.get("paused_agents") or [])
+        if bool(self.data.get("pause_all")) or agent in (self.data.get("paused_agents") or []):
+            return True
+        rec = self.get_agent(agent)
+        return bool(rec and rec.get("status") in ("paused", "disabled"))
+    # ---- agent registry
+    @staticmethod
+    def _agent_key(name, tenant="default"):
+        return f"{tenant or 'default'}:{name}"
+    def get_agent(self, name, tenant=None):
+        agents = self.data.get("agents") or {}
+        if tenant:
+            return agents.get(self._agent_key(name, tenant))
+        for rec in agents.values():
+            if rec.get("name") == name:
+                return rec
+        return None
+    def list_agents(self, tenant=None):
+        out = [dict(r) for r in (self.data.get("agents") or {}).values()
+               if not tenant or r.get("tenant", "default") == tenant]
+        return sorted(out, key=lambda r: (r.get("tenant", ""), r.get("name", "")))
+    def _validate_agent(self, name, role, permissions):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,59}", name or ""):
+            raise ValueError("agent name must be 1-60 chars: letters, digits, _ . -")
+        if role not in ROLE_ACTIONS and role not in (self.data.get("custom_roles") or {}):
+            raise ValueError(f"unknown role '{role}' (create the custom role first)")
+        bad = [a for a in (permissions or []) if a not in ACTION_RISK]
+        if bad: raise ValueError(f"unknown actions: {', '.join(bad)}")
+    def register_agent(self, name, tenant="default", role="support",
+                       permissions=None, description="", actor="admin",
+                       update=False):
+        name = str(name or "").strip(); tenant = str(tenant or "default").strip()[:60] or "default"
+        permissions = list(dict.fromkeys(permissions or []))
+        with self._lock:
+            self._validate_agent(name, role, permissions)
+            key = self._agent_key(name, tenant)
+            existing = (self.data.get("agents") or {}).get(key)
+            if existing and not update:
+                raise ValueError(f"agent '{name}' already registered in tenant '{tenant}'")
+            now = int(time.time())
+            rec = {"id": key, "name": name, "tenant": tenant, "role": role,
+                   "permissions": permissions,
+                   "description": str(description or "")[:300],
+                   "status": (existing or {}).get("status", "enabled"),
+                   "created_at": (existing or {}).get("created_at", now),
+                   "updated_at": now, "registered_by": str(actor)[:60]}
+            def fn():
+                self.data.setdefault("agents", {})[key] = rec; return dict(rec)
+            return self._mutate(f"agent {'updated' if existing else 'registered'}: {key}", actor, fn)
+    def update_agent(self, name, tenant="default", status=None, role=None,
+                     permissions=None, description=None, actor="admin"):
+        with self._lock:
+            key = self._agent_key(str(name or "").strip(), tenant or "default")
+            rec = (self.data.get("agents") or {}).get(key)
+            if not rec: raise ValueError(f"agent '{name}' is not registered")
+            if status is not None and status not in ("enabled", "disabled", "paused"):
+                raise ValueError("status must be enabled, disabled or paused")
+            new_role = role or rec.get("role", "support")
+            new_perms = rec.get("permissions") or [] if permissions is None else list(dict.fromkeys(permissions))
+            self._validate_agent(rec["name"], new_role, new_perms)
+            def fn():
+                if status is not None: rec["status"] = status
+                rec["role"] = new_role; rec["permissions"] = new_perms
+                if description is not None: rec["description"] = str(description)[:300]
+                rec["updated_at"] = int(time.time())
+                paused = set(self.data.get("paused_agents") or [])
+                if rec["status"] in ("paused", "disabled"): paused.add(rec["name"])
+                else: paused.discard(rec["name"])
+                self.data["paused_agents"] = sorted(paused)
+                return dict(rec)
+            return self._mutate(f"agent updated: {key} status={rec.get('status')}", actor, fn)
+    # ---- custom roles / policy versions
+    def role_actions(self, role):
+        if role in ROLE_ACTIONS: return set(ROLE_ACTIONS[role])
+        rec = (self.data.get("custom_roles") or {}).get(role)
+        return set(rec.get("actions") or []) if rec else None
+    def all_role_actions(self):
+        out = {r: set(a) for r, a in ROLE_ACTIONS.items()}
+        for name, rec in (self.data.get("custom_roles") or {}).items():
+            out[name] = set(rec.get("actions") or [])
+        return out
+    def create_custom_role(self, name, actions, actor="admin", description=""):
+        name = str(name or "").strip().lower()
+        actions = list(dict.fromkeys(actions or []))
+        if not re.fullmatch(r"[a-z][a-z0-9_\-]{1,30}", name):
+            raise ValueError("role name must be lowercase slug, 2-31 chars")
+        if name in ROLE_ACTIONS: raise ValueError(f"'{name}' is a built-in role")
+        bad = [a for a in actions if a not in ACTION_RISK]
+        if bad: raise ValueError(f"unknown actions: {', '.join(bad)}")
+        if "change_permissions" in actions:
+            raise ValueError("custom roles may not include change_permissions (privilege-escalation prevention)")
+        if not actions: raise ValueError("custom role needs at least one action")
+        def fn():
+            self.data.setdefault("custom_roles", {})[name] = {
+                "name": name, "actions": actions,
+                "description": str(description or "")[:300],
+                "created_by": str(actor)[:60], "created_at": int(time.time())}
+            return dict(self.data["custom_roles"][name])
+        return self._mutate(f"custom role created: {name}", actor, fn)
+    def delete_custom_role(self, name, actor="admin"):
+        with self._lock:
+            if name not in (self.data.get("custom_roles") or {}):
+                raise ValueError(f"custom role '{name}' not found")
+            def fn():
+                del self.data["custom_roles"][name]; return {"deleted": name}
+            return self._mutate(f"custom role deleted: {name}", actor, fn)
+    def policy_versions(self):
+        return [{k: v for k, v in ver.items() if k != "state"}
+                for ver in reversed(self.data.get("policy_versions") or [])]
+    def rollback_policy(self, version, actor="admin"):
+        with self._lock:
+            target = next((v for v in self.data.get("policy_versions") or []
+                           if int(v.get("version") or 0) == int(version)), None)
+            if not target: raise ValueError(f"policy version {version} not found")
+            state = json.loads(json.dumps(target.get("state") or {}))
+            def fn():
+                for k in ("block_phrases", "allow_phrases", "paused_agents",
+                          "pause_all", "agents", "custom_roles"):
+                    if k in state: self.data[k] = state[k]
+                return {"rolled_back_to": int(version)}
+            return self._mutate(f"policy rollback to version {version}", actor, fn)
+    # ---- alert acknowledgement state
+    def set_alert_state(self, alert_id, status, actor="admin", note=""):
+        if status not in ("open", "acknowledged", "resolved"):
+            raise ValueError("alert status must be open, acknowledged or resolved")
+        alert_id = str(alert_id or "").strip()[:80]
+        if not alert_id: raise ValueError("alert id required")
+        with self._lock:
+            rec = (self.data.get("alerts") or {}).get(alert_id, {"id": alert_id, "history": []})
+            rec["status"] = status; rec["updated_at"] = int(time.time())
+            rec["updated_by"] = str(actor)[:60]
+            rec.setdefault("history", []).append(
+                {"status": status, "actor": str(actor)[:60],
+                 "note": str(note or "")[:300], "ts": int(time.time())})
+            def fn():
+                self.data.setdefault("alerts", {})[alert_id] = rec; return dict(rec)
+            # alert ack is operational state, not a policy change: no version bump
+            with self._lock:
+                out = fn(); self._save(); return out
+    def alert_state(self, alert_id):
+        return (self.data.get("alerts") or {}).get(alert_id) or {}
+
+    # ---- organizations / workspaces (workspace == tenant)
+    @staticmethod
+    def _slug(value, what="name"):
+        slug = re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")[:60]
+        if not slug: raise ValueError(f"{what} required")
+        return slug
+    def create_organization(self, name, workspace="default", actor="admin",
+                            max_workspaces=None):
+        name = str(name or "").strip()[:80]
+        if not name: raise ValueError("organization name required")
+        org_id = self._slug(name, "organization name")
+        workspace = self._slug(workspace, "workspace")
+        with self._lock:
+            orgs = self.data.setdefault("organizations", {})
+            if org_id in orgs: raise ValueError(f"organization '{org_id}' already exists")
+            if max_workspaces and len({w for o in orgs.values()
+                    for w in o.get("workspaces", [])} | {workspace}) > int(max_workspaces):
+                raise ValueError("plan workspace limit reached; upgrade to add more")
+            rec = {"id": org_id, "name": name, "workspaces": [workspace],
+                   "created_by": str(actor)[:60], "created_at": int(time.time())}
+            orgs[org_id] = rec; self._save(); return dict(rec)
+    def add_workspace(self, org_id, workspace, actor="admin", max_workspaces=None):
+        workspace = self._slug(workspace, "workspace")
+        with self._lock:
+            org = (self.data.get("organizations") or {}).get(str(org_id or ""))
+            if not org: raise ValueError(f"organization '{org_id}' not found")
+            if workspace in org.get("workspaces", []):
+                raise ValueError(f"workspace '{workspace}' already in organization")
+            if max_workspaces and len({w for o in (self.data.get("organizations") or {}).values()
+                    for w in o.get("workspaces", [])} | {workspace}) > int(max_workspaces):
+                raise ValueError("plan workspace limit reached; upgrade to add more")
+            org.setdefault("workspaces", []).append(workspace)
+            org["updated_by"] = str(actor)[:60]; org["updated_at"] = int(time.time())
+            self._save(); return dict(org)
+    def list_organizations(self, tenant=None, actor=None):
+        out = []
+        for org in (self.data.get("organizations") or {}).values():
+            if tenant and tenant not in org.get("workspaces", []) \
+                    and org.get("created_by") != actor:
+                continue
+            out.append(dict(org))
+        return sorted(out, key=lambda o: o.get("id", ""))
+    # ---- integration test state
+    def record_integration_test(self, agent, tenant, ok, detail=""):
+        with self._lock:
+            key = self._agent_key(agent, tenant)
+            rec = self.data.setdefault("integrations", {}).setdefault(key, {})
+            rec.update({"agent": agent, "tenant": tenant, "last_test_at": int(time.time()),
+                        "last_test_ok": bool(ok), "last_test_detail": str(detail)[:200]})
+            self._save(); return dict(rec)
+    def integration_state(self, agent, tenant):
+        return dict((self.data.get("integrations") or {}).get(
+            self._agent_key(agent, tenant)) or {})
+    # ---- one-time secure-execution grants
+    def create_execution_grant(self, agent, tenant, action, ttl_seconds=300):
+        grant_id = "as_grant_" + secrets.token_urlsafe(24)
+        with self._lock:
+            grants = self.data.setdefault("executions", {})
+            now = int(time.time())
+            for gid in [g for g, r in grants.items()
+                        if int(r.get("expires_at") or 0) < now - 86400]:
+                del grants[gid]
+            grants[grant_id] = {"agent": agent, "tenant": tenant, "action": action,
+                                "status": "authorized", "created_at": now,
+                                "expires_at": now + int(ttl_seconds)}
+            self._save()
+        return grant_id
+    def consume_execution_grant(self, grant_id, tenant, status="completed"):
+        if status not in ("completed", "failed"):
+            raise ValueError("status must be completed or failed")
+        with self._lock:
+            rec = (self.data.get("executions") or {}).get(str(grant_id or ""))
+            if not rec or rec.get("tenant") != tenant:
+                raise ValueError("execution grant not found for this workspace")
+            if rec.get("status") != "authorized":
+                raise ValueError("execution grant already used (replay blocked)")
+            if int(rec.get("expires_at") or 0) < int(time.time()):
+                rec["status"] = "expired"; self._save()
+                raise ValueError("execution grant expired")
+            rec["status"] = status; rec["reported_at"] = int(time.time())
+            self._save(); return dict(rec)
+    # ---- backup schedule / history
+    def set_backup_schedule(self, enabled, interval_hours=24, actor="admin"):
+        interval = int(interval_hours or 24)
+        if interval < 1 or interval > 720:
+            raise ValueError("interval_hours must be between 1 and 720")
+        with self._lock:
+            sched = dict(self.data.get("backup_schedule") or {})
+            sched.update({"enabled": bool(enabled), "interval_hours": interval,
+                          "next_run": int(time.time()) + interval * 3600 if enabled else None,
+                          "updated_by": str(actor)[:60], "updated_at": int(time.time())})
+            self.data["backup_schedule"] = sched; self._save(); return dict(sched)
+    def backup_schedule(self):
+        return dict(self.data.get("backup_schedule") or _policy_defaults()["backup_schedule"])
+    def record_backup_history(self, entry):
+        with self._lock:
+            hist = self.data.setdefault("backup_history", [])
+            hist.append({"ts": int(time.time()), **{k: entry.get(k) for k in
+                         ("kind", "ok", "file", "encrypted", "entries", "error", "actor")}})
+            del hist[:-100]
+            if entry.get("kind") == "scheduled":
+                sched = self.data.setdefault("backup_schedule", {})
+                sched["last_run"] = int(time.time())
+                if sched.get("enabled"):
+                    sched["next_run"] = int(time.time()) + int(sched.get("interval_hours") or 24) * 3600
+            self._save(); return hist[-1]
+    def backup_history(self):
+        return list(reversed(self.data.get("backup_history") or []))
 
 def scan(text: str, allowlist=None, block_at: int = 60, review_at: int = 25,
          policy=None) -> ScanResult:
@@ -501,16 +816,18 @@ class GateDecision:
     risk: str
 
 def check_action(role: str, action: str, approved_by_human: bool = False,
-                 amount: float = 0.0, approval_threshold: float = 100.0) -> GateDecision:
+                 amount: float = 0.0, approval_threshold: float = 100.0,
+                 role_actions_map=None) -> GateDecision:
     """Least-privilege gate: unknown action/role = deny; high risk = human."""
     risk = ACTION_RISK.get(action)
     if risk is None:
         return GateDecision("deny", f"Unknown action '{action}' — denied by default",
                             action, role, "unknown")
-    if role not in ROLE_ACTIONS:
+    allowed_actions = (role_actions_map or ROLE_ACTIONS).get(role)
+    if allowed_actions is None:
         return GateDecision("deny", f"Unknown role '{role}' — denied by default",
                             action, role, risk)
-    if action not in ROLE_ACTIONS[role]:
+    if action not in allowed_actions:
         return GateDecision("deny",
                             f"Role '{role}' may not perform '{action}' (excessive agency blocked)",
                             action, role, risk)
@@ -610,6 +927,43 @@ class RateLimiter:
         q.append((now, cost))
         return True, f"OK ({len(recent) + 1}/{self.max_requests} req, cost {spent + cost:.2f}/{self.max_cost:.2f})"
 
+# ------------------------------------------- audit secret-safety + masking
+_SENSITIVE_KEY_RE = re.compile(
+    r"(password|passwd|pwd|secret|token|api[-_]?key|authorization|"
+    r"private[-_]?key|credential|session|cookie)", re.I)
+_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@"
+                       r"([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+
+def mask_sensitive_text(text) -> str:
+    """Mask emails (j***@example.com) and redact secrets/PII for display."""
+    out = _EMAIL_RE.sub(lambda m: f"{m.group(1)}***@{m.group(2)}",
+                        str(text if text is not None else ""))
+    return redact(out)
+
+def _sanitize_audit_value(value, key=""):
+    """Secrets must never reach the audit log: sensitive keys are dropped
+    to a placeholder and every string is credential/PII-redacted."""
+    if key and _SENSITIVE_KEY_RE.search(str(key)):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {str(k): _sanitize_audit_value(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_audit_value(v) for v in value]
+    if isinstance(value, str):
+        return redact(value)
+    return value
+
+def _mask_detail(value, key=""):
+    if key and _SENSITIVE_KEY_RE.search(str(key)):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {str(k): _mask_detail(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mask_detail(v) for v in value]
+    if isinstance(value, str):
+        return mask_sensitive_text(value)
+    return value
+
 # ------------------------------------------------------- 7. audit log chain
 
 class AuditLog:
@@ -617,6 +971,37 @@ class AuditLog:
     def __init__(self, path):
         self.path = Path(path)
         self._lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def _file_lock(self):
+        """Cross-process lock so concurrent writers (separate guard
+        instances/processes on one audit file) cannot fork the chain."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        fh = lock_path.open("a+")
+        try:
+            try:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            except ImportError:  # Windows
+                import msvcrt
+                fh.seek(0)
+                if not fh.read(1):
+                    fh.write(" "); fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+        finally:
+            try:
+                try:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except ImportError:
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            finally:
+                fh.close()
 
     def _last_hash(self) -> str:
         if not self.path.exists():
@@ -631,9 +1016,11 @@ class AuditLog:
         return last
 
     def append(self, event: str, actor: str, detail: dict) -> dict:
-        with self._lock:
-            entry = {"ts": int(time.time()), "event": event, "actor": actor,
-                     "detail": detail, "prev": self._last_hash()}
+        with self._lock, self._file_lock():
+            entry = {"ts": int(time.time()), "event": event,
+                     "actor": redact(str(actor)),
+                     "detail": _sanitize_audit_value(detail or {}),
+                     "prev": self._last_hash()}
             entry["hash"] = hashlib.sha256(
                 json.dumps(entry, sort_keys=True, default=str).encode()).hexdigest()
             with self.path.open("a") as fh:
@@ -685,42 +1072,89 @@ def verify_webhook(secret: str, body: bytes, header: str,
         return False, "Signature mismatch — body or secret is wrong/tampered"
     return True, "Signature valid"
 
+
+APPROVAL_TTL_SECONDS = 24 * 3600
 class ApprovalStore:
-    """Pending human approvals: approve / reject / edit, consumed once."""
+    """Pending human approvals: approve / reject / edit, consumed once,
+    expire after APPROVAL_TTL_SECONDS, and cannot be self-approved by
+    the user who requested them (separation of duties)."""
     def __init__(self, path=None):
         self.path = Path(path) if path else HERE / "guard_approvals.json"
         self._lock = threading.Lock(); self.items = []
         if self.path.exists():
             try: self.items = json.loads(self.path.read_text())
             except (ValueError, OSError): self.items = []
-    def _save(self): self.path.write_text(json.dumps(self.items, indent=2, default=str))
+    def _save(self):
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.items, indent=2, default=str))
+        os.replace(tmp, self.path)
     def reload(self):
         self.items = []
         if self.path.exists():
             try: self.items = json.loads(self.path.read_text())
             except (ValueError, OSError): self.items = []
         return self.items
-    def create(self, role, action, payload, actor, amount=0.0):
+    def _expire_locked(self, now=None):
+        now = int(time.time()) if now is None else now
+        changed = False
+        for i in self.items:
+            if i.get("status") == "pending" and int(i.get("expires_at") or 0) \
+                    and int(i["expires_at"]) <= now:
+                i["status"] = "expired"; i["decided_at"] = now; changed = True
+        if changed: self._save()
+        return changed
+    def create(self, role, action, payload, actor, amount=0.0, tenant="default",
+               requested_by="", ttl_seconds=APPROVAL_TTL_SECONDS):
+        now = int(time.time())
         item = {"id": secrets.token_hex(6), "role": role, "action": action,
                 "payload": payload or {}, "actor": actor, "amount": amount,
-                "status": "pending", "created_at": int(time.time())}
+                "tenant": tenant, "requested_by": str(requested_by or "")[:60],
+                "risk": ACTION_RISK.get(action, "unknown"),
+                "status": "pending", "created_at": now,
+                "expires_at": now + int(ttl_seconds)}
         with self._lock: self.items.append(item); self._save()
         return item
-    def pending(self): return [i for i in self.items if i["status"] == "pending"]
-    def decide(self, approval_id, decision, edited_payload=None):
+    def pending(self):
         with self._lock:
+            self._expire_locked()
+            return [i for i in self.items if i["status"] == "pending"]
+    def history(self, tenant=None):
+        with self._lock:
+            self._expire_locked()
+            rows = [dict(i) for i in self.items
+                    if not tenant or i.get("tenant", "default") == tenant]
+            return sorted(rows, key=lambda i: -int(i.get("created_at") or 0))
+    def decide(self, approval_id, decision, edited_payload=None, decider=""):
+        if decision not in ("approve", "reject"):
+            raise ValueError("decision must be approve or reject")
+        with self._lock:
+            self._expire_locked()
             for i in self.items:
                 if i["id"] == approval_id and i["status"] == "pending":
+                    if decision == "approve" and decider and \
+                            decider == i.get("requested_by"):
+                        raise PermissionError(
+                            "self-approval is not allowed: the user who "
+                            "requested this action cannot approve it")
                     i["status"] = "approved" if decision == "approve" else "rejected"
                     if edited_payload is not None: i["payload"] = edited_payload
-                    i["decided_at"] = int(time.time()); self._save(); return i
+                    i["decided_at"] = int(time.time())
+                    i["decided_by"] = str(decider or "")[:60]
+                    self._save(); return i
         return None
-    def consume(self, approval_id, role, action):
+    def consume(self, approval_id, role, action, tenant="default", amount=0.0):
+        """Consume an approved queue item once. It only matches the exact
+        role/action/tenant it was approved for, never for a larger amount
+        than the human approved, and never after expiry."""
         with self._lock:
+            self._expire_locked()
             for i in self.items:
                 if (i["id"] == approval_id and i["status"] == "approved"
-                        and i["role"] == role and i["action"] == action):
-                    i["status"] = "used"; self._save(); return i
+                        and i["role"] == role and i["action"] == action
+                        and i.get("tenant", "default") == tenant
+                        and float(amount or 0) <= float(i.get("amount") or 0)):
+                    i["status"] = "used"; i["used_at"] = int(time.time())
+                    self._save(); return i
         return None
 
 # ------------------------------------------------------------- guard facade
@@ -742,59 +1176,182 @@ class AgentGuard:
         if self.audit:
             self.audit.append(event, actor, detail)
 
-    def inspect_input(self, text: str, actor: str = "agent") -> ScanResult:
+    def _agent_blocked(self, actor, tenant):
+        rec = self.policy.get_agent(actor, tenant) or self.policy.get_agent(actor)
+        return rec if rec and rec.get("status") in ("disabled", "paused") else None
+    def inspect_input(self, text: str, actor: str = "agent", tenant: str = "default") -> ScanResult:
+        blocked = self._agent_blocked(actor, tenant)
+        if blocked:
+            self._log("agent_paused", actor, {"action": "input_scan", "tenant": tenant})
+            return ScanResult("block", 100, [Finding(
+                "injection", "agent_disabled", "critical", 65,
+                f"Agent '{actor}' is {blocked['status']} in the registry")], "")
         result = scan(text, self.allowlist, policy=self.policy)
         self._log("input_scan", actor,
-                  {"verdict": result.verdict, "score": result.risk_score,
-                   "kinds": [f.kind for f in result.findings]})
+                  {"verdict": result.verdict, "score": result.risk_score, "tenant": tenant,
+                   "kinds": [f.kind for f in result.findings],
+                   "categories": [f.category for f in result.findings]})
         return result
 
-    def inspect_output(self, text: str, actor: str = "agent") -> ScanResult:
+    def inspect_output(self, text: str, actor: str = "agent", tenant: str = "default") -> ScanResult:
         """Scan what the agent is about to send out; always return redacted."""
+        blocked = self._agent_blocked(actor, tenant)
+        if blocked:
+            self._log("agent_paused", actor, {"action": "output_scan", "tenant": tenant})
+            return ScanResult("block", 100, [Finding(
+                "injection", "agent_disabled", "critical", 65,
+                f"Agent '{actor}' is {blocked['status']} in the registry")], "")
         result = scan(text, self.allowlist, policy=self.policy)
         self._log("output_scan", actor,
-                  {"verdict": result.verdict, "score": result.risk_score,
-                   "kinds": [f.kind for f in result.findings]})
+                  {"verdict": result.verdict, "score": result.risk_score, "tenant": tenant,
+                   "kinds": [f.kind for f in result.findings],
+                   "categories": [f.category for f in result.findings]})
         return result
 
     def authorize(self, role: str, action: str, payload=None,
                   approved_by_human: bool = False, amount: float = 0.0,
                   cost: float = 0.0, actor: str = "agent",
-                  approval_id: str = None) -> dict:
+                  approval_id: str = None, tenant: str = "default",
+                  requested_by: str = "") -> dict:
+        # SECURITY: `approved_by_human` is accepted only for backward
+        # compatibility and is deliberately IGNORED. A caller-supplied flag
+        # is not human approval. The only approval that counts is an
+        # approval-queue item (approval_id) that a human approved in the
+        # console and that is consumed exactly once here.
+        del approved_by_human
         if self.policy.is_paused(actor):
-            self._log("agent_paused", actor, {"action": action})
+            self._log("agent_paused", actor, {"action": action, "tenant": tenant})
             return {"decision": "deny",
-                    "reason": f"Agent '{actor}' is paused (kill switch on)"}
+                    "reason": f"Agent '{actor}' is paused/disabled (kill switch or registry)"}
+        agent_rec = self.policy.get_agent(actor, tenant)
+        if agent_rec and agent_rec.get("permissions") and \
+                action not in agent_rec["permissions"]:
+            self._log("action_blocked", actor,
+                      {"action": action, "role": role, "decision": "deny",
+                       "reason": "outside agent-specific permissions",
+                       "tenant": tenant, "cost": cost})
+            return {"decision": "deny",
+                    "reason": f"Agent '{actor}' is not permitted to perform "
+                              f"'{action}' (agent-specific permissions)"}
         approved_item = None
         if approval_id:
-            approved_item = self.approvals.consume(approval_id, role, action)
+            approved_item = self.approvals.consume(
+                approval_id, role, action, tenant=tenant, amount=amount)
             if approved_item:
-                approved_by_human = True
                 payload = approved_item.get("payload") or payload
-        gate = check_action(role, action, approved_by_human, amount)
+        gate = check_action(role, action,
+                            approved_by_human=approved_item is not None,
+                            amount=amount,
+                            role_actions_map=self.policy.all_role_actions())
         if gate.decision != "allow":
             out = {"decision": gate.decision, "reason": gate.reason}
             if gate.decision == "needs_approval":
-                item = self.approvals.create(role, action, payload, actor, amount)
+                item = self.approvals.create(role, action, payload, actor, amount,
+                                             tenant=tenant, requested_by=requested_by)
                 out["approval_id"] = item["id"]
                 self._log("approval_requested", actor,
-                          {"action": action, "approval_id": item["id"]})
-            self._log("action_blocked", actor, asdict(gate))
+                          {"action": action, "approval_id": item["id"], "tenant": tenant})
+            self._log("action_blocked", actor, {**asdict(gate), "tenant": tenant, "cost": cost})
             return out
         ok, why = self.limiter.check(actor, cost)
         if not ok:
-            self._log("rate_limited", actor, {"action": action, "reason": why})
+            self._log("rate_limited", actor, {"action": action, "reason": why, "tenant": tenant})
             return {"decision": "deny", "reason": why}
         duplicate, key = self.idem.check_and_record(action, payload or {})
         if duplicate:
-            self._log("duplicate_blocked", actor, {"action": action, "key": key[:12]})
+            self._log("duplicate_blocked", actor, {"action": action, "key": key[:12], "tenant": tenant})
             return {"decision": "deny",
                     "reason": "Duplicate action blocked (idempotency key already used)",
                     "idempotency_key": key}
         self._log("action_allowed", actor,
-                  {"action": action, "role": role, "key": key[:12]})
+                  {"action": action, "role": role, "key": key[:12], "tenant": tenant, "cost": cost})
         return {"decision": "allow", "reason": gate.reason, "idempotency_key": key}
 
+
+
+    def permission_check(self, role, action, amount=0.0, actor="agent",
+                         tenant="default") -> dict:
+        """Dry-run authorization (no approval created, nothing recorded as
+        executed): ALLOW / REVIEW / BLOCK from identity role, agent
+        registry permissions and the kill switch."""
+        if self.policy.is_paused(actor):
+            return {"decision": "BLOCK", "legacy_decision": "deny", "action": action,
+                    "role": role, "risk": ACTION_RISK.get(action, "unknown"),
+                    "reason": f"Agent '{actor}' is paused/disabled"}
+        rec = self.policy.get_agent(actor, tenant)
+        if rec and rec.get("permissions") and action not in rec["permissions"]:
+            return {"decision": "BLOCK", "legacy_decision": "deny", "action": action,
+                    "role": role, "risk": ACTION_RISK.get(action, "unknown"),
+                    "reason": f"Agent '{actor}' is not permitted to perform '{action}'"}
+        gate = check_action(role, action, amount=amount,
+                            role_actions_map=self.policy.all_role_actions())
+        mapping = {"allow": "ALLOW", "needs_approval": "REVIEW", "deny": "BLOCK"}
+        return {"decision": mapping[gate.decision], "legacy_decision": gate.decision,
+                "action": action, "role": role, "risk": gate.risk,
+                "reason": gate.reason}
+
+    def execute_protected(self, role, action, payload=None, executor=None,
+                          actor="agent", tenant="default", approval_id=None,
+                          amount=0.0, cost=0.0, content=None,
+                          requested_by="") -> dict:
+        """Fail-closed secure execution: authenticate (caller identity) ->
+        content scan -> permission/policy -> approval -> authorize ->
+        execute -> audit. The executor callable runs ONLY on ALLOW.
+        Without an executor (REST gateway) a one-time execution grant is
+        issued instead; the SDK runs the action locally only on ALLOW and
+        reports completion against that grant (replay blocked)."""
+        payload = payload or {}
+        text = content if content is not None else json.dumps(payload, default=str)
+        result = self.inspect_input(str(text), actor, tenant)
+        if result.verdict == "block":
+            self._log("execution_blocked", actor,
+                      {"action": action, "tenant": tenant,
+                       "summary": f"Execution blocked by content scan (risk {result.risk_score}/100)"})
+            return {"decision": "BLOCK", "legacy_decision": "deny", "executed": False,
+                    "reason": "Content scan blocked this action",
+                    "scan": result.to_dict()}
+        if result.verdict == "review" and not approval_id:
+            item = self.approvals.create(role, action, payload, actor, amount,
+                                         tenant=tenant, requested_by=requested_by)
+            self._log("approval_requested", actor,
+                      {"action": action, "approval_id": item["id"], "tenant": tenant,
+                       "summary": "Content scan needs human review before execution"})
+            return {"decision": "REVIEW", "legacy_decision": "needs_approval",
+                    "executed": False, "approval_id": item["id"],
+                    "reason": "Content scan needs human review",
+                    "scan": result.to_dict()}
+        out = self.authorize(role, action, payload, amount=amount, cost=cost,
+                             actor=actor, approval_id=approval_id, tenant=tenant,
+                             requested_by=requested_by)
+        mapping = {"allow": "ALLOW", "needs_approval": "REVIEW", "deny": "BLOCK"}
+        decision = mapping.get(out.get("decision"), "BLOCK")
+        result_out = {**out, "decision": decision,
+                      "legacy_decision": out.get("decision"),
+                      "executed": False, "scan": result.to_dict()}
+        if decision != "ALLOW":
+            return result_out
+        if executor is None:
+            grant = self.policy.create_execution_grant(actor, tenant, action)
+            self._log("execution_authorized", actor,
+                      {"action": action, "tenant": tenant,
+                       "summary": "Secure execution authorized; one-time grant issued"})
+            result_out["execution_grant"] = grant
+            result_out["grant_expires_in_seconds"] = 300
+            return result_out
+        try:
+            value = executor()
+        except Exception as exc:  # fail closed: report, never pretend success
+            self._log("execution_failed", actor,
+                      {"action": action, "tenant": tenant,
+                       "summary": f"Executor failed: {type(exc).__name__}"})
+            return {**result_out, "decision": "BLOCK", "executed": False,
+                    "reason": f"Executor failed ({type(exc).__name__}); action not completed"}
+        self._log("execution_completed", actor,
+                  {"action": action, "tenant": tenant,
+                   "summary": "Protected action executed after ALLOW decision"})
+        result_out["executed"] = True
+        result_out["result"] = value
+        return result_out
 
 # ---------------------------------------------------------- 17. backup/restore
 
@@ -1138,10 +1695,15 @@ def _event_outcome(entry):
         return "allowed"
     if event == "action_blocked":
         return "review" if detail.get("decision") == "needs_approval" else "blocked"
-    if event in ("duplicate_blocked", "rate_limited", "agent_paused"):
+    if event in ("duplicate_blocked", "agent_paused"):
         return "blocked"
+    if event in ("login_failed", "login_attack_alert", "rate_limited"):
+        return "failed"
     if event == "approval_requested":
         return "review"
+    if event == "approval_decided" and "rejected" in str(
+            detail.get("summary", "")).lower():
+        return "failed"
     return "allowed"
 
 def _event_summary(entry):
@@ -1161,18 +1723,270 @@ def _event_summary(entry):
         return f"Approval requested for {d.get('action','')} (#{d.get('approval_id','')})"
     if event == "agent_paused":
         return f"Paused agent tried {d.get('action','')}"
+    if event == "login_failed":
+        return f"Failed login attempt from {d.get('ip', 'unknown IP')}"
+    if event == "login_attack_alert":
+        return d.get("summary") or "Repeated failed login attempts detected"
+    if event == "login":
+        return f"Signed in as {d.get('role', '')} (tenant {d.get('tenant', 'default')})"
+    if event == "logout":
+        return "Signed out"
     if event in ("approval_decided", "agent_pause_changed", "api_key_created",
                  "api_key_revoked", "policy_changed", "backup_created",
                  "backup_restored", "backup_verified"):
         return d.get("summary") or event.replace("_", " ")
     return event
 
-def _dashboard_data(guard):
+def validate_redirect_chain(urls, allowlist=None) -> dict:
+    """Validate every redirect hop with the same SSRF rules (no fetching)."""
+    hops=[{"url":u,"findings":[f.kind for f in check_url(u,allowlist)]} for u in (urls or [])]
+    return {"ok": all(not h["findings"] for h in hops), "hops": hops}
+
+def run_with_timeout(fn, timeout_seconds=5.0, fallback=None):
+    """Run fn with a timeout; on timeout/error return safe fallback dict."""
+    box={}
+    def _run():
+        try: box["value"]=fn()
+        except Exception as exc: box["error"]=str(exc)
+    t=threading.Thread(target=_run,daemon=True); t.start(); t.join(timeout_seconds)
+    if t.is_alive(): return {"ok":False,"reason":"timeout","fallback":fallback}
+    if "error" in box: return {"ok":False,"reason":box["error"],"fallback":fallback}
+    return {"ok":True,"value":box.get("value")}
+
+def _tenant_of(entry):
+    return (entry.get("detail") or {}).get("tenant") or "default"
+
+
+# ------------------------------------------------- live events query engine
+EVENT_OUTCOMES = ("allowed", "blocked", "review", "failed")
+FAILED_LOGIN_ALERT_THRESHOLD = 3
+FAILED_LOGIN_WINDOW_SECONDS = 900
+
+def _public_event(entry, index=None):
+    """One audit entry as shown/exported: identifiers masked, secrets gone."""
+    detail = entry.get("detail") or {}
+    ts = int(entry.get("ts") or 0)
+    return {
+        "id": entry.get("hash") or f"line-{index}",
+        "index": index, "ts": ts,
+        "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "",
+        "agent": mask_sensitive_text(entry.get("actor") or "agent"),
+        "event": entry.get("event", ""),
+        "outcome": _event_outcome(entry),
+        "summary": mask_sensitive_text(_event_summary(entry)),
+        "risk": detail.get("score"),
+        "tenant": _tenant_of(entry),
+        "hash": (entry.get("hash") or "")[:10],
+        "full_hash": entry.get("hash") or "",
+        "prev_hash": entry.get("prev") or "",
+        "detail": _mask_detail(detail),
+    }
+
+def _parse_event_bound(value, end=False):
+    """Epoch, YYYY-MM-DD (whole local day) or ISO datetime -> epoch/None."""
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    if text.isdigit():
+        return int(text)
+    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d %H:%M:%S"):
+        try:
+            parsed = time.strptime(text, fmt)
+        except ValueError:
+            continue
+        epoch = int(time.mktime(parsed))
+        return epoch + 86399 if (end and fmt == "%Y-%m-%d") else epoch
+    raise ValueError(f"bad date: {value!r} (use YYYY-MM-DD)")
+
+def _failed_login_alert(entries, now=None):
+    now = int(time.time()) if now is None else now
+    recent = [e for e in entries if e.get("event") == "login_failed"
+              and int(e.get("ts") or 0) > now - FAILED_LOGIN_WINDOW_SECONDS]
+    total = sum(1 for e in entries if e.get("event") == "login_failed")
+    active = len(recent) >= FAILED_LOGIN_ALERT_THRESHOLD
+    return {"active": active, "recent_count": len(recent), "total": total,
+            "threshold": FAILED_LOGIN_ALERT_THRESHOLD,
+            "window_minutes": FAILED_LOGIN_WINDOW_SECONDS // 60,
+            "message": (f"{len(recent)} failed login attempts in the last "
+                        f"{FAILED_LOGIN_WINDOW_SECONDS // 60} minutes — "
+                        "possible password guessing. Login locks after 5 "
+                        "failures from one IP.") if active else ""}
+
+def _audit_status(guard):
+    ok, entries, bad = (guard.audit.verify() if guard.audit else (True, 0, None))
+    return {"ok": ok, "entries": entries, "first_bad_line": bad,
+            "alert": "" if ok else (
+                f"TAMPERING DETECTED: audit hash chain verification FAILED "
+                f"at line {bad}. Stored events may have been modified — "
+                "do not trust this log until it is investigated/restored "
+                "from a verified backup.")}
+
+def query_events(guard, tenant=None, outcome="", q="", date_from="",
+                 date_to="", page=1, per_page=25):
+    """Filtered, paginated, masked view of the real stored audit events."""
+    if outcome and outcome not in EVENT_OUTCOMES:
+        raise ValueError(f"outcome must be one of {', '.join(EVENT_OUTCOMES)}")
+    start = _parse_event_bound(date_from)
+    end = _parse_event_bound(date_to, end=True)
+    if start is not None and end is not None and start > end:
+        raise ValueError("date_from is after date_to")
+    entries = _read_audit_entries(guard.audit.path if guard.audit else None)
+    indexed = [(i + 1, e) for i, e in enumerate(entries)
+               if not tenant or _tenant_of(e) == tenant]
+    facets = Counter(_event_outcome(e) for _, e in indexed)
+    needle = str(q or "").strip().lower()
+    rows = []
+    for index, entry in indexed:
+        ts = int(entry.get("ts") or 0)
+        if outcome and _event_outcome(entry) != outcome:
+            continue
+        if start is not None and ts < start:
+            continue
+        if end is not None and ts > end:
+            continue
+        public = _public_event(entry, index)
+        if needle and needle not in json.dumps(public, default=str).lower():
+            continue
+        rows.append(public)
+    rows.reverse()  # newest first
+    per_page = max(1, min(100, int(per_page or 25)))
+    page = max(1, int(page or 1))
+    total = len(rows)
+    total_pages = max(1, -(-total // per_page))
+    page = min(page, total_pages)
+    return {"events": rows[(page - 1) * per_page: page * per_page],
+            "total": total, "page": page, "per_page": per_page,
+            "total_pages": total_pages,
+            "counts": {name: facets.get(name, 0) for name in EVENT_OUTCOMES},
+            "audit": _audit_status(guard),
+            "failed_login_alert": _failed_login_alert(
+                [e for _, e in indexed])}
+
+def event_detail(guard, tenant, event_id):
+    """Full masked detail for one stored event, tenant-scoped."""
+    entries = _read_audit_entries(guard.audit.path if guard.audit else None)
+    for i, entry in enumerate(entries):
+        if tenant and _tenant_of(entry) != tenant:
+            continue
+        if event_id in (entry.get("hash"), str(i + 1), f"line-{i + 1}"):
+            out = _public_event(entry, i + 1)
+            out["audit"] = _audit_status(guard)
+            return out
+    return None
+
+def export_events(guard, tenant=None, outcome="", q="", date_from="",
+                  date_to="", fmt="csv"):
+    """All filtered events (masked) as CSV or JSON bytes."""
+    result = query_events(guard, tenant, outcome, q, date_from, date_to,
+                          page=1, per_page=100)
+    rows = list(result["events"])
+    for page in range(2, result["total_pages"] + 1):
+        rows += query_events(guard, tenant, outcome, q, date_from, date_to,
+                             page=page, per_page=100)["events"]
+    if fmt == "json":
+        payload = {"product": "AgentShield", "version": VERSION,
+                   "exported_at": int(time.time()),
+                   "audit": result["audit"], "total": result["total"],
+                   "events": rows}
+        return (json.dumps(payload, indent=2).encode(),
+                "application/json", "agentshield-events.json")
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["time", "agent", "event", "outcome", "summary",
+                     "risk", "tenant", "hash", "prev_hash"])
+    def cell(value):
+        # Neutralize spreadsheet formula injection (=, +, -, @, tab, CR).
+        text = "" if value is None else str(value)
+        return "'" + text if text.lstrip()[:1] in ("=", "+", "-", "@",
+                                                   "\t", "\r") else text
+    for e in rows:
+        writer.writerow([cell(e["time"]), cell(e["agent"]), cell(e["event"]),
+                         cell(e["outcome"]), cell(e["summary"]),
+                         "" if e["risk"] is None else e["risk"],
+                         cell(e["tenant"]), cell(e["full_hash"]),
+                         cell(e["prev_hash"])])
+    return (buf.getvalue().encode(), "text/csv; charset=utf-8",
+            "agentshield-events.csv")
+
+
+ALERT_SEVERITIES = ("critical", "high", "medium", "low")
+def _alert_category_severity(entry):
+    event, d = entry.get("event", ""), entry.get("detail") or {}
+    cats = set(d.get("categories") or []); kinds = set(d.get("kinds") or [])
+    score = int(d.get("score") or 0)
+    if event == "login_attack_alert": return "authentication", "critical"
+    if event == "login_failed": return "authentication", "medium"
+    if "credential" in cats: return "credential_exposure", "critical"
+    if "injection" in cats:
+        return "prompt_injection", "critical" if score >= 80 else "high"
+    if "pii" in cats: return "data_leakage", "high"
+    if event in ("action_blocked", "agent_paused", "duplicate_blocked"):
+        risk = d.get("risk") or ACTION_RISK.get(d.get("action"), "")
+        return "unauthorized_action", "critical" if risk == "critical" else "high"
+    if event == "rate_limited": return "excessive_usage", "medium"
+    if event == "approval_requested": return "approval", "medium"
+    if event == "backup_failed": return "backup", "high"
+    if event == "policy_changed": return "policy_change", "low"
+    return "security_event", "medium" if _event_outcome(entry) == "failed" else "low"
+
+def build_alerts(guard, tenant=None, severity="", status="", q=""):
+    """Real alerts derived from stored audit events (never fabricated),
+    with persistent acknowledge/resolve state from the policy store."""
+    if severity and severity not in ALERT_SEVERITIES:
+        raise ValueError(f"severity must be one of {ALERT_SEVERITIES}")
+    if status and status not in ("open", "acknowledged", "resolved"):
+        raise ValueError("status must be open, acknowledged or resolved")
+    entries = _read_audit_entries(guard.audit.path if guard.audit else None)
+    alerts = []
+    audit_ok, _, audit_bad = (guard.audit.verify() if guard.audit else (True, 0, None))
+    if not audit_ok:
+        state = guard.policy.alert_state("audit-integrity")
+        alerts.append({"id": "audit-integrity", "category": "audit_integrity",
+                       "severity": "critical", "status": state.get("status", "open"),
+                       "event": "audit_chain_broken", "outcome": "failed",
+                       "agent": "system", "tenant": tenant or "default",
+                       "time": "", "ts": int(time.time()), "hash": "",
+                       "summary": f"TAMPERING DETECTED: audit hash chain failed at line {audit_bad}",
+                       "history": state.get("history", [])})
+    for i, entry in enumerate(entries):
+        if tenant and _tenant_of(entry) != tenant:
+            continue
+        outcome = _event_outcome(entry)
+        if outcome not in ("blocked", "review", "failed") and \
+                entry.get("event") not in ("policy_changed", "backup_failed"):
+            continue
+        category, sev = _alert_category_severity(entry)
+        alert_id = (entry.get("hash") or hashlib.sha256(
+            json.dumps(entry, sort_keys=True, default=str).encode()).hexdigest())[:16]
+        state = guard.policy.alert_state(alert_id)
+        pub = _public_event(entry, i + 1)
+        alerts.append({"id": alert_id, "category": category, "severity": sev,
+                       "status": state.get("status", "open"),
+                       "event": pub["event"], "outcome": outcome,
+                       "agent": pub["agent"], "tenant": pub["tenant"],
+                       "time": pub["time"], "ts": pub["ts"],
+                       "hash": pub["hash"], "summary": pub["summary"],
+                       "risk": pub["risk"],
+                       "updated_by": state.get("updated_by", ""),
+                       "history": state.get("history", [])})
+    _sev_rank = {name: i for i, name in enumerate(ALERT_SEVERITIES)}
+    alerts.sort(key=lambda a: (_sev_rank.get(a["severity"], 9), -int(a.get("ts") or 0)))
+    needle = str(q or "").strip().lower()
+    if severity: alerts = [a for a in alerts if a["severity"] == severity]
+    if status: alerts = [a for a in alerts if a["status"] == status]
+    if needle:
+        alerts = [a for a in alerts if needle in json.dumps(a, default=str).lower()]
+    return alerts
+
+def _dashboard_data(guard, tenant=None):
     """Real dashboard data derived from the hash-chained audit log."""
     audit_path = guard.audit.path if guard.audit else None
     entries = _read_audit_entries(audit_path)
-    audit_ok, audit_n, _ = (guard.audit.verify() if guard.audit
-                            else (True, 0, None))
+    if tenant:
+        entries=[e for e in entries if _tenant_of(e)==tenant]
+    audit_ok, audit_n, audit_bad = (guard.audit.verify() if guard.audit
+                                    else (True, 0, None))
     outcomes = Counter(_event_outcome(e) for e in entries)
     kinds = Counter()
     agents = {}
@@ -1181,7 +1995,8 @@ def _dashboard_data(guard):
         for k in d.get("kinds") or []:
             kinds[k] += 1
         actor = e.get("actor") or "agent"
-        a = agents.setdefault(actor, {"name": actor, "events": 0, "blocked": 0,
+        a = agents.setdefault(actor, {"name": mask_sensitive_text(actor),
+                                      "events": 0, "blocked": 0, "failed": 0,
                                       "review": 0, "allowed": 0,
                                       "max_risk": 0, "last_seen": 0})
         a["events"] += 1
@@ -1194,17 +2009,41 @@ def _dashboard_data(guard):
         a["last_seen_iso"] = (time.strftime("%Y-%m-%d %H:%M:%S",
                                             time.localtime(a["last_seen"]))
                               if a["last_seen"] else "—")
-    events = []
-    for e in reversed(entries[-100:]):
-        outcome = _event_outcome(e)
-        events.append({
-            "ts": e.get("ts"), "time": time.strftime(
-                "%Y-%m-%d %H:%M:%S", time.localtime(e.get("ts") or now)),
-            "agent": e.get("actor") or "agent", "event": e.get("event", ""),
-            "outcome": outcome, "summary": _event_summary(e),
-            "risk": (e.get("detail") or {}).get("score"),
-            "hash": (e.get("hash") or "")[:10]})
-    alerts = [ev for ev in events if ev["outcome"] in ("blocked", "review")][:25]
+    # merge registered agents (even if they have no events yet)
+    for rec in guard.policy.list_agents(tenant):
+        a = agents.setdefault(rec["name"], {"name": mask_sensitive_text(rec["name"]),
+            "events": 0, "blocked": 0, "failed": 0, "review": 0, "allowed": 0,
+            "max_risk": 0, "last_seen": 0})
+        a.update({"registered": True, "id": rec["id"], "tenant": rec["tenant"],
+                  "role": rec["role"], "permissions": rec.get("permissions") or [],
+                  "description": rec.get("description", ""),
+                  "registry_status": rec.get("status", "enabled")})
+    for a in agents.values():
+        a.setdefault("registered", False)
+        if a.get("registry_status") in ("disabled", "paused"):
+            a["status"] = a["registry_status"]
+        a["risk_level"] = ("critical" if a["max_risk"] >= 80 else
+                           "high" if a["max_risk"] >= 60 else
+                           "medium" if a["max_risk"] >= 25 else "low")
+        a["suspicious"] = bool(a["blocked"] >= 3 or a["max_risk"] >= 80)
+    events = [_public_event(e) for e in reversed(entries[-100:])]
+    all_alerts = build_alerts(guard, tenant)
+    alerts = all_alerts[:25]
+    scanner_history = [_public_event(e) for e in reversed(entries)
+                       if e.get("event") in ("input_scan", "output_scan")][:25]
+    for ev, raw in zip(scanner_history,
+                       [e for e in reversed(entries)
+                        if e.get("event") in ("input_scan", "output_scan")][:25]):
+        ev["direction"] = "output" if raw.get("event") == "output_scan" else "input"
+    approval_history = guard.approvals.history(tenant)
+    pending_approvals = [a for a in approval_history if a["status"] == "pending"]
+    registered = guard.policy.list_agents(tenant)
+    sev_counts = Counter(a["severity"] for a in all_alerts if a["status"] != "resolved")
+    risk_dist = Counter(a["risk_level"] for a in agents.values())
+    # system risk: weighted open alerts + blocked ratio, capped 0..100
+    weighted = (sev_counts.get("critical", 0) * 25 + sev_counts.get("high", 0) * 12
+                + sev_counts.get("medium", 0) * 5 + sev_counts.get("low", 0) * 2)
+    system_risk = min(100, weighted + (10 if not audit_ok else 0))
     days = []
     for back in range(6, -1, -1):
         day = time.localtime(now - back * 86400)
@@ -1217,14 +2056,17 @@ def _dashboard_data(guard):
                                         time.localtime(e.get("ts") or 0)) == stamp)
         days.append({"label": label, "date": stamp, "events": count,
                      "blocked": blocked})
-    policies = [{"role": role,
+    policies = [{"role": role, "custom": role not in ROLE_ACTIONS,
                  "actions": [{"action": act, "risk": ACTION_RISK[act],
                               "approval_required": ACTION_RISK[act] in ("high", "critical")}
                              for act in sorted(actions)]}
-                for role, actions in ROLE_ACTIONS.items()]
+                for role, actions in guard.policy.all_role_actions().items()]
     return {
         "version": VERSION, "generated_at": now,
         "audit_ok": audit_ok, "audit_entries": audit_n,
+        "audit_bad_line": audit_bad,
+        "audit_alert": _audit_status(guard)["alert"],
+        "failed_login_alert": _failed_login_alert(entries),
         "stats": {
             "total_events": len(entries),
             "scans": sum(1 for e in entries
@@ -1235,42 +2077,158 @@ def _dashboard_data(guard):
             "blocked": outcomes.get("blocked", 0),
             "review": outcomes.get("review", 0),
             "allowed": outcomes.get("allowed", 0),
-            "alerts": len(alerts), "agents": len(agents)},
+            "failed": outcomes.get("failed", 0),
+            "alerts": sum(1 for a in all_alerts if a["status"] != "resolved"), "agents": len(agents),
+            "threats": outcomes.get("blocked",0)+outcomes.get("review",0),
+            "injection_attempts": sum(1 for e in entries if "injection" in ((e.get("detail") or {}).get("categories") or [])),
+            "leakage_attempts": sum(1 for e in entries if set((e.get("detail") or {}).get("categories") or []) & {"pii","credential"}),
+            "credential_attempts": sum(1 for e in entries if "credential" in ((e.get("detail") or {}).get("categories") or [])),
+            "failed_actions": sum(1 for e in entries if e.get("event") in ("action_blocked","duplicate_blocked","rate_limited","agent_paused")),
+            "failed_logins": sum(1 for e in entries if e.get("event") == "login_failed"),
+            "api_usage": sum(1 for e in entries if e.get("event") in ("input_scan","output_scan","action_allowed","action_blocked")),
+            "estimated_cost": round(sum(float((e.get("detail") or {}).get("cost") or 0) for e in entries),4),
+            "registered_agents": len(registered),
+            "active_agents": sum(1 for a in agents.values() if a["status"] == "active"),
+            "disabled_agents": sum(1 for r in registered if r.get("status") == "disabled"),
+            "paused_agents": sum(1 for r in registered if r.get("status") == "paused"),
+            "pending_approvals": len(pending_approvals),
+            "resolved_alerts": sum(1 for a in all_alerts if a["status"] == "resolved"),
+            "acknowledged_alerts": sum(1 for a in all_alerts if a["status"] == "acknowledged"),
+            "critical_incidents": sev_counts.get("critical", 0),
+            "system_risk_score": system_risk,
+            "alert_severity": {k: sev_counts.get(k, 0) for k in ALERT_SEVERITIES},
+            "agent_risk_distribution": {k: risk_dist.get(k, 0) for k in ALERT_SEVERITIES},
+            "approval_status": dict(Counter(a["status"] for a in approval_history))},
         "outcomes": dict(outcomes), "top_kinds": kinds.most_common(8),
         "days": days, "events": events, "alerts": alerts,
         "agents": sorted(agents.values(), key=lambda a: -a["last_seen"]),
         "policies": policies,
-        "pending_approvals": guard.approvals.pending(),
-        "policy": guard.policy.data,
+        "pending_approvals": pending_approvals,
+        "approval_history": approval_history[:25],
+        "scanner_history": scanner_history,
+        "registered_agents": registered,
+        "custom_roles": guard.policy.data.get("custom_roles") or {},
+        "policy_version": guard.policy.data.get("policy_version", 0),
+        "policy_versions": guard.policy.policy_versions(),
+        "backup_schedule": guard.policy.backup_schedule(),
+        "backup_history": guard.policy.backup_history()[:10],
+        "policy": {k: v for k, v in guard.policy.data.items()
+                   if k not in ("policy_versions", "alerts", "executions")},
         "action_risk": [{"action": a, "risk": r,
                          "approval_required": r in ("high", "critical")}
                         for a, r in sorted(ACTION_RISK.items())]}
+
+def _rewrite_audit(path, kept, anchor_summary):
+    prev="GENESIS"; lines=[]
+    anchor={"ts":int(time.time()),"event":"retention_anchor","actor":"system",
+            "detail":{"summary":anchor_summary},"prev":prev}
+    anchor["hash"]=hashlib.sha256(json.dumps(anchor,sort_keys=True,default=str).encode()).hexdigest()
+    lines.append(json.dumps(anchor)); prev=anchor["hash"]
+    for e in kept:
+        e=dict(e); e["prev"]=prev; e.pop("hash",None)
+        e["hash"]=hashlib.sha256(json.dumps(e,sort_keys=True,default=str).encode()).hexdigest()
+        lines.append(json.dumps(e,default=str)); prev=e["hash"]
+    Path(path).write_text("\n".join(lines)+"\n")
+
+def apply_retention(audit_path, retention_days=365, now=None):
+    """Archive entries older than retention_days; new chain anchors to old."""
+    now=int(time.time()) if now is None else now
+    entries=_read_audit_entries(audit_path)
+    cutoff=now-int(retention_days)*86400
+    old=[e for e in entries if int(e.get("ts") or 0)<cutoff]
+    kept=[e for e in entries if int(e.get("ts") or 0)>=cutoff]
+    if not old: return {"archived":0,"kept":len(kept)}
+    archive=Path(str(audit_path)+f".archive-{now}.jsonl")
+    archive.write_text("\n".join(json.dumps(e,default=str) for e in old)+"\n")
+    try: os.chmod(archive,0o600)
+    except OSError: pass
+    _rewrite_audit(audit_path,kept,f"Retention: {len(old)} entries older than {retention_days} days archived to {archive.name}; previous chain head {(old[-1].get('hash') or '')[:16]}")
+    return {"archived":len(old),"kept":len(kept),"archive":str(archive)}
+
+def delete_tenant_data(audit_path, tenant):
+    """Remove one tenant's audit entries and re-chain the remainder."""
+    entries=_read_audit_entries(audit_path)
+    kept=[e for e in entries if _tenant_of(e)!=tenant]
+    removed=len(entries)-len(kept)
+    if removed: _rewrite_audit(audit_path,kept,f"Tenant data deletion: {removed} entries for tenant {tenant} removed at owner request")
+    return {"tenant":tenant,"removed":removed,"kept":len(kept)}
+
+def security_report(guard, tenant=None):
+    data=_dashboard_data(guard,tenant)
+    return {"product":"AgentShield","version":VERSION,"generated_at":data["generated_at"],
+            "tenant":tenant or "all","audit_ok":data["audit_ok"],
+            "audit_entries":data["audit_entries"],"stats":data["stats"],
+            "top_kinds":data["top_kinds"],"alerts":data["alerts"][:25],
+            "agents":data["agents"]}
+
+def report_html(report):
+    rows="".join(f"<tr><td>{_esc(k)}</td><td>{_esc(v)}</td></tr>" for k,v in report["stats"].items())
+    return ("<!doctype html><title>AgentShield Security Report</title>"
+            "<h1>AgentShield Security Report</h1>"
+            f"<p>Tenant: {_esc(report['tenant'])} · Audit chain: "
+            f"{'VALID' if report['audit_ok'] else 'BROKEN'} · Entries: {report['audit_entries']}</p>"
+            f"<table>{rows}</table>")
 
 # ------------------------------------------- 10/11/12. auth, plans, audit
 
 PLANS = [
     {"id": "free", "name": "Free", "price_usd_month": 0,
      "tagline": "Run it yourself, locally",
-     "features": ["All 9 protections, unlimited local scans",
+     "features": ["2 registered agents, 5,000 security checks/month",
                   "Login-protected security console",
                   "Hash-chained audit log + alerts",
                   "1 workspace, community support"]},
-    {"id": "pro", "name": "Pro", "price_usd_month": 19,
+    {"id": "pro", "name": "Pro", "price_usd_month": 29,
      "tagline": "For one business running agents daily",
-     "features": ["Everything in Free",
-                  "Setup + n8n/CRM/WhatsApp integration done for you",
+     "features": ["10 registered agents, 100,000 security checks/month",
+                  "Universal API + Python/JS SDKs",
                   "Custom policies for your agents and roles",
                   "Monthly security review of alerts and audit log",
                   "Priority support"]},
-    {"id": "agency", "name": "Agency", "price_usd_month": 49,
+    {"id": "agency", "name": "Agency", "price_usd_month": 99,
      "tagline": "For agencies running agents for clients",
-     "features": ["Everything in Pro",
+     "features": ["50 registered agents, 500,000 security checks/month",
                   "Multi-client workspaces and agent policies",
                   "Client-ready security reports from the audit log",
                   "Onboarding help for each new client",
                   "Priority support"]},
+    {"id": "enterprise", "name": "Enterprise", "price_usd_month": None,
+     "tagline": "Custom limits and deployment",
+     "features": ["Configurable agent / check / workspace limits",
+                  "Everything in Agency",
+                  "Custom deployment and security review",
+                  "Contact Faizan Ahsan for custom pricing"]},
 ]
 PLAN_IDS = [p["id"] for p in PLANS]
+PLAN_LIMITS = {"free": {"users": 2, "tenants": 1, "agents": 2,
+                        "monthly_checks": 5000},
+               "pro": {"users": 10, "tenants": 3, "agents": 10,
+                       "monthly_checks": 100000},
+               "agency": {"users": 50, "tenants": 20, "agents": 50,
+                          "monthly_checks": 500000},
+               "enterprise": {"users": 1000, "tenants": 100, "agents": 1000,
+                              "monthly_checks": 10000000}}
+
+def plan_limits(plan):
+    """Plan limits; Enterprise limits are configurable via environment
+    (AGENTSHIELD_ENTERPRISE_AGENTS / _CHECKS / _USERS / _WORKSPACES)."""
+    limits = dict(PLAN_LIMITS.get(plan) or PLAN_LIMITS["free"])
+    if plan == "enterprise":
+        for key, env in (("agents", "AGENTSHIELD_ENTERPRISE_AGENTS"),
+                         ("monthly_checks", "AGENTSHIELD_ENTERPRISE_CHECKS"),
+                         ("users", "AGENTSHIELD_ENTERPRISE_USERS"),
+                         ("tenants", "AGENTSHIELD_ENTERPRISE_WORKSPACES")):
+            raw = os.environ.get(env)
+            if raw:
+                try:
+                    value = int(raw)
+                    if value > 0:
+                        limits[key] = value
+                except ValueError:
+                    pass
+    return limits
+
+CONSOLE_ROLES = ("viewer","support","operator","admin")
 _PBKDF2_ITERATIONS = 310_000
 _WEAK_PASSWORDS = {"admin", "password", "123456", "12345678", "changeme",
                    "letmein", "guard", "faizan"}
@@ -1292,6 +2250,284 @@ def verify_password(password: str, record: dict) -> bool:
     except (KeyError, ValueError, TypeError):
         return False
     return hmac.compare_digest(dk, expected)
+
+API_SCOPES = ("scan", "action", "tool-call", "agents:read", "agents:write",
+              "events:read", "events:report", "alerts:read", "alerts:write",
+              "policies:read", "policies:test", "approvals:read",
+              "approvals:decide", "audit:verify", "keys:manage",
+              "integrations:read", "integrations:write", "orgs:read",
+              "orgs:write", "usage:read", "billing:read", "billing:write")
+LEGACY_KEY_SCOPES = ["scan", "action", "tool-call"]
+DEFAULT_KEY_SCOPES = ["scan", "action", "tool-call", "agents:read",
+                      "events:report", "approvals:read", "audit:verify"]
+
+# ------------------------------------------------------- Paddle Billing
+# Env-configured only. No IDs or credentials are invented or hard-coded:
+# without the env vars below, checkout is disabled (clear not-configured
+# state) and no payment can be taken. Activation happens ONLY from a
+# signature-verified, idempotent Paddle webhook.
+class BillingNotConfigured(Exception):
+    def __init__(self, missing):
+        super().__init__("Paddle billing is not configured; missing: "
+                         + ", ".join(missing))
+        self.missing = list(missing)
+
+class BillingError(Exception):
+    pass
+
+def paddle_config(env=None):
+    env = os.environ if env is None else env
+    environment = (env.get("PADDLE_ENVIRONMENT") or "sandbox").strip().lower()
+    if environment not in ("sandbox", "production"):
+        environment = "sandbox"
+    prices = {plan: (env.get(f"PADDLE_PRICE_{plan.upper()}") or "").strip()
+              for plan in ("pro", "agency", "enterprise")}
+    missing = []
+    if not (env.get("PADDLE_API_KEY") or "").strip():
+        missing.append("PADDLE_API_KEY")
+    if not (env.get("PADDLE_WEBHOOK_SECRET") or "").strip():
+        missing.append("PADDLE_WEBHOOK_SECRET")
+    if not prices["pro"]:
+        missing.append("PADDLE_PRICE_PRO")
+    if not prices["agency"]:
+        missing.append("PADDLE_PRICE_AGENCY")
+    return {
+        "environment": environment,
+        "base_url": ("https://sandbox-api.paddle.com"
+                     if environment == "sandbox"
+                     else "https://api.paddle.com"),
+        "api_key": (env.get("PADDLE_API_KEY") or "").strip(),
+        "webhook_secret": (env.get("PADDLE_WEBHOOK_SECRET") or "").strip(),
+        "client_token": (env.get("PADDLE_CLIENT_TOKEN") or "").strip(),
+        "prices": prices,
+        "checkout_url": (env.get("PADDLE_DEFAULT_PAYMENT_LINK") or "").strip(),
+        "missing": missing,
+        "checkout_ready": bool((env.get("PADDLE_API_KEY") or "").strip()
+                               and (prices["pro"] or prices["agency"])),
+        "webhook_ready": bool((env.get("PADDLE_WEBHOOK_SECRET") or "").strip()),
+    }
+
+def paddle_public_status(auth, tenant="default", agents_used=0):
+    cfg = paddle_config()
+    billing = auth.billing_state()
+    sub = billing.get("subscription") or {}
+    status = auth.plan_status()
+    return {
+        "configured": cfg["checkout_ready"] and cfg["webhook_ready"],
+        "checkout_ready": cfg["checkout_ready"],
+        "webhook_ready": cfg["webhook_ready"],
+        "environment": cfg["environment"],
+        "missing": cfg["missing"],
+        "plans": [{**plan, "limits": plan_limits(plan["id"]),
+                   "checkout_available": bool(
+                       cfg["checkout_ready"]
+                       and cfg["prices"].get(plan["id"]))}
+                  for plan in PLANS],
+        "current_plan": status["plan"],
+        "plan_source": status.get("source"),
+        "subscription": ({k: sub.get(k) for k in
+                          ("id", "status", "plan", "customer_id",
+                           "current_period_end", "cancel_at_period_end",
+                           "tenant", "updated_at")} if sub else None),
+        "usage": auth.usage_status(),
+        "agents": {"used": agents_used,
+                   "limit": plan_limits(status["plan"])["agents"]},
+        "workspace": tenant,
+        "note": ("Checkout is created server-side via Paddle; the plan "
+                 "activates only when Paddle's signed webhook arrives."
+                 if cfg["checkout_ready"] else
+                 "Paddle is not configured on this deployment — checkout "
+                 "is disabled and no payment can be taken. Set the env "
+                 "vars in .env.example to enable it."),
+    }
+
+def _paddle_request(cfg, method, path, body=None, transport=None):
+    url = cfg["base_url"] + path
+    headers = {"Authorization": f"Bearer {cfg['api_key']}",
+               "Content-Type": "application/json", "Paddle-Version": "1"}
+    if transport is not None:
+        status, data = transport(method, url, headers, body)
+    else:
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(
+            url, method=method, headers=headers,
+            data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                status, data = resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                data = json.loads(exc.read() or b"{}")
+            except ValueError:
+                data = {}
+            status = exc.code
+        except Exception as exc:
+            raise BillingError(f"Paddle API unreachable ({type(exc).__name__})")
+    if status >= 400:
+        detail = ((data or {}).get("error") or {}).get("detail") or \
+            ((data or {}).get("error") or {}).get("code") or "request failed"
+        raise BillingError(f"Paddle API error {status}: {detail}")
+    return data or {}
+
+def create_paddle_checkout(plan, tenant="default", username="",
+                           transport=None, env=None):
+    """Create a Paddle transaction server-side and return its hosted
+    checkout URL. Raises BillingNotConfigured when env is absent —
+    never fabricates a checkout or a payment."""
+    cfg = paddle_config(env)
+    if plan not in ("pro", "agency", "enterprise"):
+        raise ValueError("checkout plan must be pro, agency or enterprise")
+    missing = []
+    if not cfg["api_key"]:
+        missing.append("PADDLE_API_KEY")
+    if not cfg["prices"].get(plan):
+        missing.append(f"PADDLE_PRICE_{plan.upper()}")
+    if missing:
+        raise BillingNotConfigured(missing)
+    body = {"items": [{"price_id": cfg["prices"][plan], "quantity": 1}],
+            "collection_mode": "automatic",
+            "custom_data": {"product": "agentshield", "plan": plan,
+                            "tenant": tenant, "username": username}}
+    if cfg["checkout_url"]:
+        body["checkout"] = {"url": cfg["checkout_url"]}
+    data = _paddle_request(cfg, "POST", "/transactions", body, transport)
+    txn = data.get("data") or {}
+    checkout_url = (txn.get("checkout") or {}).get("url")
+    if not checkout_url:
+        raise BillingError(
+            "Paddle returned no checkout URL — set a default payment link "
+            "in Paddle Dashboard → Checkout settings (point it at your "
+            "public /billing/checkout page) and retry.")
+    return {"plan": plan, "transaction_id": txn.get("id"),
+            "checkout_url": checkout_url, "environment": cfg["environment"]}
+
+def create_paddle_portal_session(customer_id, subscription_id=None,
+                                 transport=None, env=None):
+    cfg = paddle_config(env)
+    if not cfg["api_key"]:
+        raise BillingNotConfigured(["PADDLE_API_KEY"])
+    if not customer_id:
+        raise BillingError("no Paddle customer on this subscription yet")
+    body = {}
+    if subscription_id:
+        body["subscription_ids"] = [subscription_id]
+    data = _paddle_request(
+        cfg, "POST", f"/customers/{customer_id}/portal-sessions",
+        body, transport)
+    urls = (data.get("data") or {}).get("urls") or {}
+    if not urls.get("general"):
+        raise BillingError("Paddle returned no customer portal URL")
+    return {"portal_url": urls["general"], "environment": cfg["environment"]}
+
+def verify_paddle_signature(secret, raw_body: bytes, header: str,
+                            tolerance_seconds=None, now=None):
+    """Paddle-Signature: ts=<unix>;h1=<hmac>[;h1=<hmac>...]
+    Signed payload is '<ts>:<raw body>', HMAC-SHA256 with the
+    notification destination secret. Constant-time compare."""
+    if not secret:
+        return False, "webhook secret not configured"
+    if tolerance_seconds is None:
+        try:
+            tolerance_seconds = int(os.environ.get(
+                "PADDLE_WEBHOOK_TOLERANCE_SECONDS") or 300)
+        except ValueError:
+            tolerance_seconds = 300
+    ts, signatures = None, []
+    for part in (header or "").split(";"):
+        key, _, value = part.strip().partition("=")
+        if key == "ts":
+            ts = value
+        elif key == "h1":
+            signatures.append(value)
+    if not ts or not signatures:
+        return False, "malformed Paddle-Signature header"
+    try:
+        ts_int = int(ts)
+    except ValueError:
+        return False, "malformed signature timestamp"
+    now = int(time.time()) if now is None else now
+    if abs(now - ts_int) > tolerance_seconds:
+        return False, "signature timestamp outside tolerance (replay?)"
+    expected = hmac.new(secret.encode(), ts.encode() + b":" + raw_body,
+                        hashlib.sha256).hexdigest()
+    if any(hmac.compare_digest(expected, sig) for sig in signatures):
+        return True, "signature valid"
+    return False, "signature mismatch"
+
+def _parse_paddle_time(value):
+    if not value:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        import datetime
+        return int(datetime.datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+def process_paddle_webhook(auth, raw_body: bytes, signature_header: str,
+                           env=None):
+    """Verify + apply a Paddle webhook. Raises PermissionError on a bad
+    signature, ValueError on malformed payload. Idempotent by event id.
+    A paid plan activates ONLY here, from a verified subscription event."""
+    cfg = paddle_config(env)
+    ok, reason = verify_paddle_signature(cfg["webhook_secret"], raw_body,
+                                         signature_header)
+    if not ok:
+        raise PermissionError(reason)
+    try:
+        event = json.loads(raw_body or b"{}")
+    except ValueError:
+        raise ValueError("webhook body is not valid JSON")
+    event_id = event.get("event_id") or event.get("id")
+    event_type = event.get("event_type") or ""
+    data = event.get("data") or {}
+    custom = data.get("custom_data") or {}
+    price_to_plan = {v: k for k, v in cfg["prices"].items() if v}
+    def plan_from(obj):
+        if (obj.get("custom_data") or {}).get("plan") in PLAN_IDS:
+            return obj["custom_data"]["plan"]
+        for item in obj.get("items") or []:
+            price_id = ((item.get("price") or {}).get("id")
+                        or item.get("price_id"))
+            if price_id in price_to_plan:
+                return price_to_plan[price_id]
+        return None
+    subscription = transaction = None
+    if event_type.startswith("subscription."):
+        period = data.get("current_billing_period") or {}
+        scheduled = data.get("scheduled_change") or {}
+        existing = (auth.billing_state().get("subscription") or {})
+        subscription = {
+            "id": data.get("id"),
+            "status": data.get("status") or event_type.rsplit(".", 1)[-1],
+            "plan": plan_from(data) or existing.get("plan") or "free",
+            "customer_id": data.get("customer_id"),
+            "price_id": (((data.get("items") or [{}])[0].get("price") or {})
+                         .get("id")),
+            "current_period_end": _parse_paddle_time(period.get("ends_at")),
+            "cancel_at_period_end": scheduled.get("action") == "cancel",
+            "tenant": custom.get("tenant") or existing.get("tenant")
+                      or "default",
+            "username": custom.get("username"),
+            "updated_at": int(time.time()),
+        }
+        if event_type == "subscription.canceled":
+            subscription["status"] = "canceled"
+    elif event_type.startswith("transaction."):
+        # Recorded for the billing dashboard; a transaction alone never
+        # activates a plan — the subscription event does that.
+        transaction = {"id": data.get("id"), "status": data.get("status"),
+                       "subscription_id": data.get("subscription_id"),
+                       "plan": plan_from(data), "event_type": event_type,
+                       "at": int(time.time())}
+    result = auth.apply_billing_event(event_id, event_type,
+                                      subscription=subscription,
+                                      transaction=transaction)
+    return {**result, "event_id": event_id}
+
 
 class AuthStore:
     """Admin login + current plan, stored next to guard.py as JSON.
@@ -1344,7 +2580,7 @@ class AuthStore:
     @property
     def is_configured(self) -> bool:
         self._reload()
-        return bool(self.env_password or self.data.get("password"))
+        return bool(self.env_password or self.data.get("password") or self.data.get("users"))
 
     @property
     def username(self) -> str:
@@ -1353,9 +2589,7 @@ class AuthStore:
 
     @property
     def plan(self) -> str:
-        self._reload()
-        plan = os.environ.get("GUARD_PLAN") or self.data.get("plan", "free")
-        return plan if plan in PLAN_IDS else "free"
+        return self.plan_status()["plan"]
 
     def set_password(self, password: str, username: str = "admin"):
         if len(password) < 10:
@@ -1365,36 +2599,293 @@ class AuthStore:
         self.data["username"] = (username or "admin").strip()[:60] or "admin"
         self.data["password"] = hash_password(password)
         self.data.setdefault("plan", "free")
+        users=self.data.setdefault("users",[])
+        for u in users:
+            if u.get("username")==self.data["username"]:
+                u["password"]=self.data["password"]; u["role"]="admin"; break
+        else:
+            users.append({"username":self.data["username"],"role":"admin",
+                          "tenant":"default","password":self.data["password"],
+                          "created_at":int(time.time()),"disabled":False})
         self._save()
 
-    def set_plan(self, plan: str):
+    def set_plan(self, plan: str, days: int = None):
         if plan not in PLAN_IDS:
             raise ValueError(f"Plan must be one of: {', '.join(PLAN_IDS)}")
         self.data["plan"] = plan
+        self.data["plan_source"] = "manual"
+        self.data["manual_override"] = True
+        if plan=="free" or not days:
+            self.data.pop("plan_expires_at",None)
+        else:
+            self.data["plan_expires_at"]=int(time.time())+int(days)*86400
         self._save()
 
-    def create_api_key(self, name: str = "api") -> str:
+    def create_api_key(self, name: str = "api", tenant: str = "default",
+                       role: str = "support", allowed_roles=None,
+                       expires_days=None, scopes=None, agent=None) -> str:
+        if role not in (allowed_roles or CONSOLE_ROLES):
+            raise ValueError(f"Role must be one of {tuple(allowed_roles or CONSOLE_ROLES)}")
+        scopes = list(dict.fromkeys(scopes or DEFAULT_KEY_SCOPES))
+        bad = [x for x in scopes if x not in API_SCOPES]
+        if bad: raise ValueError(f"unknown API scopes: {', '.join(bad)}")
+        if expires_days is not None and not (1 <= int(expires_days) <= 3650):
+            raise ValueError("expires_days must be between 1 and 3650")
         raw = "as_live_" + secrets.token_urlsafe(32)
         keys = self.data.setdefault("api_keys", [])
         keys.append({"id": secrets.token_hex(4), "name": (name or "api")[:40],
                      "hash": hashlib.sha256(raw.encode()).hexdigest(),
-                     "created_at": int(time.time()), "revoked": False})
+                     "created_at": int(time.time()), "revoked": False,
+                     "tenant": tenant, "role": role, "scopes": scopes,
+                     "agent": (str(agent)[:60] if agent else None),
+                     "expires_at": (int(time.time()) + int(expires_days) * 86400
+                                    if expires_days else None),
+                     "last_used_at": None})
         self._save(); return raw
     def verify_api_key(self, raw) -> bool:
-        if not raw: return False
+        return self.api_key_identity(raw) is not None
+    def api_key_identity(self, raw):
+        if not raw: return None
         self._reload()
         digest = hashlib.sha256(str(raw).encode()).hexdigest()
-        return any(not k.get("revoked") and hmac.compare_digest(k.get("hash",""), digest)
-                   for k in self.data.get("api_keys") or [])
-    def revoke_api_key(self, key_id) -> bool:
         for k in self.data.get("api_keys") or []:
-            if k.get("id") == key_id:
-                k["revoked"] = True; self._save(); return True
+            if k.get("revoked") or not hmac.compare_digest(k.get("hash", ""), digest):
+                continue
+            if k.get("expires_at") and int(k["expires_at"]) <= int(time.time()):
+                return None  # expired key: fail closed
+            now = int(time.time())
+            if not k.get("last_used_at") or now - int(k["last_used_at"]) > 60:
+                k["last_used_at"] = now; self._save()
+            return {"username": "api:" + str(k.get("name", "api")),
+                    "role": k.get("role", "support"),
+                    "tenant": k.get("tenant", "default"),
+                    "key_id": k.get("id"), "key_name": k.get("name"),
+                    "agent": k.get("agent"),
+                    "scopes": list(k.get("scopes") or LEGACY_KEY_SCOPES),
+                    "auth_type": "api_key"}
+        return None
+    def revoke_api_key(self, key_id, tenant=None) -> bool:
+        self._reload()
+        for k in self.data.get("api_keys") or []:
+            if k.get("id") == key_id and (tenant is None
+                                          or k.get("tenant", "default") == tenant):
+                k["revoked"] = True; k["revoked_at"] = int(time.time())
+                self._save(); return True
         return False
-    def api_keys_public(self):
+    def rotate_api_key(self, key_id, tenant=None, expires_days=None,
+                       allowed_roles=None):
+        """Revoke the old key and issue a replacement with the same
+        name/tenant/role/scopes/agent. Returns (raw_key, public_record)."""
+        self._reload()
+        old = next((k for k in self.data.get("api_keys") or []
+                    if k.get("id") == key_id and not k.get("revoked")
+                    and (tenant is None or k.get("tenant", "default") == tenant)), None)
+        if not old: raise ValueError("active API key not found")
+        raw = self.create_api_key(old.get("name", "api"),
+                                  old.get("tenant", "default"),
+                                  old.get("role", "support"),
+                                  allowed_roles=allowed_roles,
+                                  expires_days=expires_days,
+                                  scopes=old.get("scopes") or LEGACY_KEY_SCOPES,
+                                  agent=old.get("agent"))
+        self.revoke_api_key(key_id, tenant)
+        public = [k for k in self.api_keys_public()
+                  if k.get("name") == old.get("name") and not k.get("revoked")][-1]
+        return raw, public
+    def api_keys_public(self, tenant=None):
         self._reload()
         return [{k2: v for k2, v in k.items() if k2 != "hash"}
-                for k in self.data.get("api_keys") or []]
+                for k in self.data.get("api_keys") or []
+                if tenant is None or k.get("tenant", "default") == tenant]
+    def record_api_usage(self, identity, path, status, latency_ms):
+        """Real API usage/latency aggregates per workspace+key+endpoint.
+        Never stores the raw key, request body or secrets."""
+        self._reload()
+        ident = identity or {}
+        key = "|".join([str(ident.get("tenant", "default")),
+                        str(ident.get("key_id") or ident.get("username") or "session"),
+                        str(path)[:80]])
+        usage = self.data.setdefault("api_usage", {})
+        rec = usage.setdefault(key, {"tenant": ident.get("tenant", "default"),
+            "key_id": ident.get("key_id"), "actor": ident.get("username"),
+            "endpoint": str(path)[:80], "requests": 0, "failed": 0,
+            "total_latency_ms": 0.0, "max_latency_ms": 0.0, "last_at": None})
+        rec["requests"] += 1
+        if int(status) >= 400: rec["failed"] += 1
+        rec["total_latency_ms"] = round(rec["total_latency_ms"] + float(latency_ms), 2)
+        rec["max_latency_ms"] = round(max(rec["max_latency_ms"], float(latency_ms)), 2)
+        rec["last_at"] = int(time.time())
+        self._save(); return rec
+    def api_usage_summary(self, tenant=None):
+        self._reload()
+        rows = []
+        for rec in (self.data.get("api_usage") or {}).values():
+            if tenant and rec.get("tenant", "default") != tenant: continue
+            row = dict(rec)
+            row["avg_latency_ms"] = round(
+                rec["total_latency_ms"] / rec["requests"], 2) if rec["requests"] else 0
+            rows.append(row)
+        rows.sort(key=lambda r: -r["requests"])
+        return {"total_requests": sum(r["requests"] for r in rows),
+                "failed_requests": sum(r["failed"] for r in rows),
+                "avg_latency_ms": round(
+                    sum(r["total_latency_ms"] for r in rows)
+                    / max(1, sum(r["requests"] for r in rows)), 2),
+                "endpoints": rows[:100]}
+    # ---- multi-user / tenants / reset / plan expiry / usage (v2.0)
+    def _users(self):
+        users=self.data.get("users")
+        if isinstance(users,list): return users
+        return []
+    def users_public(self):
+        self._reload()
+        out=[{k:v for k,v in u.items() if k not in ("password","reset")} for u in self._users()]
+        if not out and self.data.get("password"):
+            out=[{"username":self.username,"role":"admin","tenant":"default","legacy":True}]
+        return out
+    def _check_password_strength(self,password):
+        if len(password or "")<10: raise ValueError("Password must be at least 10 characters")
+        if (password or "").lower() in _WEAK_PASSWORDS: raise ValueError("That password is too common")
+    def create_user(self,username,password,role="viewer",tenant="default",allowed_roles=None):
+        self._reload(); self._check_password_strength(password)
+        username=(username or "").strip()[:60]; tenant=(tenant or "default").strip()[:60] or "default"
+        if not username: raise ValueError("Username required")
+        if role not in (allowed_roles or CONSOLE_ROLES):
+            raise ValueError(f"Role must be one of {tuple(allowed_roles or CONSOLE_ROLES)}")
+        users=self.data.setdefault("users",[])
+        # migrate legacy admin so limits/uniqueness see it
+        if not users and self.data.get("password"):
+            users.append({"username":self.username,"role":"admin","tenant":"default",
+                          "password":self.data["password"],"created_at":int(time.time())})
+        if any(u.get("username")==username for u in users): raise ValueError("Username already exists")
+        limits=plan_limits(self.plan)
+        if len(users)>=limits["users"]: raise ValueError(f"Plan '{self.plan}' allows {limits['users']} users; upgrade to add more")
+        tenants={u.get("tenant","default") for u in users}|{tenant}
+        if len(tenants)>limits["tenants"]: raise ValueError(f"Plan '{self.plan}' allows {limits['tenants']} tenant(s)")
+        user={"username":username,"role":role,"tenant":tenant,
+              "password":hash_password(password),"created_at":int(time.time()),"disabled":False}
+        users.append(user); self._save()
+        return {k:v for k,v in user.items() if k!="password"}
+    def set_user_disabled(self,username,disabled=True):
+        self._reload()
+        for u in self._users():
+            if u.get("username")==username:
+                u["disabled"]=bool(disabled); self._save(); return True
+        return False
+    def verify_user(self,username,password):
+        self._reload(); username=(username or "").strip()
+        for u in self._users():
+            if u.get("username")==username:
+                if u.get("disabled"): return None
+                if verify_password(password or "",u.get("password") or {}):
+                    return {"username":username,"role":u.get("role","viewer"),"tenant":u.get("tenant","default")}
+                return None
+        if self.verify(username,password):
+            return {"username":username,"role":"admin","tenant":"default"}
+        return None
+    def create_reset_token(self,username,ttl_seconds=3600):
+        self._reload(); username=(username or "").strip()
+        users=self.data.setdefault("users",[])
+        if not users and self.data.get("password") and username==self.username:
+            users.append({"username":username,"role":"admin","tenant":"default",
+                          "password":self.data["password"],"created_at":int(time.time())})
+        for u in users:
+            if u.get("username")==username and not u.get("disabled"):
+                raw="as_reset_"+secrets.token_urlsafe(32)
+                u["reset"]={"hash":hashlib.sha256(raw.encode()).hexdigest(),
+                            "expires":int(time.time())+int(ttl_seconds)}
+                self._save(); return raw
+        return None
+    def reset_password_with_token(self,username,token,new_password):
+        self._reload(); self._check_password_strength(new_password)
+        digest=hashlib.sha256((token or "").encode()).hexdigest()
+        for u in self._users():
+            if u.get("username")==(username or "").strip():
+                reset=u.get("reset") or {}
+                if int(reset.get("expires") or 0)<int(time.time()): return False
+                if not hmac.compare_digest(reset.get("hash",""),digest): return False
+                u["password"]=hash_password(new_password); u.pop("reset",None)
+                if u.get("username")==self.data.get("username"): self.data["password"]=u["password"]
+                self._save(); return True
+        return False
+    def billing_state(self):
+        self._reload()
+        return dict(self.data.get("billing") or {})
+    def plan_status(self):
+        self._reload()
+        billing = self.data.get("billing") or {}
+        sub = billing.get("subscription") or {}
+        now = int(time.time())
+        # A verified Paddle webhook is the only thing that activates a
+        # paid subscription. Manual set-plan is an explicit admin override
+        # (cleared by the next verified billing webhook).
+        if sub and not self.data.get("manual_override") \
+                and not os.environ.get("GUARD_PLAN"):
+            sub_plan = sub.get("plan") if sub.get("plan") in PLAN_IDS else "free"
+            status = sub.get("status", "")
+            period_end = sub.get("current_period_end")
+            if status in ("active", "trialing", "past_due"):
+                effective, expired = sub_plan, False
+            elif period_end and int(period_end) > now:
+                effective, expired = sub_plan, False  # paid until period end
+            else:
+                effective, expired = "free", status in ("canceled", "paused")
+            return {"plan": effective, "configured_plan": sub_plan,
+                    "expires_at": period_end, "expired": expired,
+                    "limits": plan_limits(effective),
+                    "source": "paddle", "subscription_status": status,
+                    "checkout_connected": paddle_config()["checkout_ready"]}
+        raw = os.environ.get("GUARD_PLAN") or self.data.get("plan", "free")
+        raw = raw if raw in PLAN_IDS else "free"
+        expires = self.data.get("plan_expires_at")
+        expired = bool(expires and raw != "free" and int(expires) < now
+                       and not os.environ.get("GUARD_PLAN"))
+        return {"plan": "free" if expired else raw, "configured_plan": raw,
+                "expires_at": expires, "expired": expired,
+                "limits": plan_limits("free" if expired else raw),
+                "source": self.data.get("plan_source", "manual"),
+                "subscription_status": (sub.get("status") if sub else None),
+                "checkout_connected": paddle_config()["checkout_ready"]}
+    def usage_status(self):
+        self._reload()
+        month = time.strftime("%Y-%m")
+        used = int((self.data.get("usage") or {}).get(month) or 0)
+        limit = plan_limits(self.plan)["monthly_checks"]
+        return {"month": month, "used": used, "limit": limit,
+                "remaining": max(0, limit - used)}
+    def apply_billing_event(self, event_id, event_type, subscription=None,
+                            transaction=None):
+        """Persist a VERIFIED Paddle webhook. Idempotent by event_id:
+        a redelivered event changes nothing and returns duplicate=True."""
+        self._reload()
+        billing = self.data.setdefault("billing", {})
+        processed = billing.setdefault("processed_events", [])
+        if event_id and event_id in processed:
+            return {"duplicate": True, "event_type": event_type,
+                    "plan": self.plan}
+        if event_id:
+            processed.append(event_id)
+            del processed[:-500]
+        billing["last_event"] = {"id": event_id, "type": event_type,
+                                 "at": int(time.time())}
+        if subscription is not None:
+            billing["subscription"] = subscription
+            self.data["manual_override"] = False
+            self.data["plan_source"] = "paddle"
+        if transaction is not None:
+            billing["last_transaction"] = transaction
+        self._save()
+        return {"duplicate": False, "event_type": event_type,
+                "plan": self.plan}
+    def record_usage(self,amount=1):
+        self._reload()
+        month=time.strftime("%Y-%m")
+        usage=self.data.setdefault("usage",{})
+        used=int(usage.get(month) or 0)
+        limit=plan_limits(self.plan)["monthly_checks"]
+        if used+amount>limit: return {"ok":False,"used":used,"limit":limit,"month":month}
+        usage[month]=used+amount; self._save()
+        return {"ok":True,"used":usage[month],"limit":limit,"month":month}
     def verify(self, username: str, password: str) -> bool:
         if (username or "").strip() != self.username:
             # still hash once so timing does not reveal the username
@@ -1411,11 +2902,15 @@ class SessionStore:
         self.ttl = ttl_seconds
         self._sessions = {}
 
-    def create(self, username: str) -> str:
+    def create(self, username: str, role: str = "admin", tenant: str = "default") -> str:
         token = secrets.token_urlsafe(32)
-        self._sessions[token] = {"user": username,
+        self._sessions[token] = {"user": username, "role": role, "tenant": tenant,
                                  "expires": time.time() + self.ttl}
         return token
+    def get_session(self, token, now: float = None):
+        if not self.get(token, now): return None
+        s=self._sessions[token]
+        return {"username":s["user"],"role":s.get("role","admin"),"tenant":s.get("tenant","default")}
 
     def get(self, token, now: float = None):
         if not token:
@@ -1558,10 +3053,45 @@ def security_audit(guard=None, auth=None, bind_host: str = "127.0.0.1") -> dict:
         "verifies hashes + audit chain and writes a pre-restore safety "
         "backup first. Backup download/restore requires login (API keys "
         "cannot use it).")
-    add("Plan / billing honesty", "pass",
-        f"Current plan: {auth.plan}. Prices are shown on /pricing; no "
-        "payment is taken inside this tool — paid plans are activated "
-        "manually by Faizan after payment is agreed outside it.")
+    add("Multi-user RBAC & tenants", "pass",
+        "Console users have viewer/support/operator/admin roles; audit and "
+        "dashboard are filtered by tenant; viewer read-only, backup/users admin-only.")
+    add("Password reset", "pass",
+        "One-time reset tokens stored only as SHA-256 hashes, expire in 1 hour.")
+    add("Retention & reports", "pass",
+        "Audit retention archives old entries with a chain anchor; tenant "
+        "deletion re-chains; JSON/HTML security reports downloadable.")
+    if guard is not None:
+        add("Agent registry, alerts, custom roles", "pass",
+            f"{len(guard.policy.list_agents())} registered agent(s), "
+            f"{len(guard.policy.data.get('custom_roles') or {})} custom role(s), "
+            f"policy version {guard.policy.data.get('policy_version', 0)} with "
+            "rollback history; alerts carry severity + acknowledge/resolve state.")
+        add("Approval expiry & separation of duties", "pass",
+            f"Approvals expire after {APPROVAL_TTL_SECONDS // 3600}h, are consumed "
+            "once, and the requesting user cannot approve their own request.")
+        sched = guard.policy.backup_schedule()
+        add("Scheduled backups", "pass" if sched.get("enabled") else "warn",
+            f"Schedule {'enabled every ' + str(sched.get('interval_hours')) + 'h' if sched.get('enabled') else 'disabled'}; "
+            f"{len(guard.policy.backup_history())} backup(s) in history. "
+            "Scheduled backups are plain zips in the private backups folder.")
+    add("Universal API + SDK gateway", "pass",
+        "Versioned /api/v1 gateway: Bearer/X-API-Key or session auth, "
+        "scoped + expiring + rotatable keys (hash-only storage), tenant "
+        "isolation, per-identity rate limit, standardized errors, and "
+        "fail-closed ALLOW/REVIEW/BLOCK secure execution with one-time "
+        "grants. Python + JS/TS SDKs ship in the repo folders.")
+    _paddle = paddle_config()
+    add("Paddle billing", "pass" if _paddle["webhook_ready"] else "warn",
+        f"Current plan: {auth.plan} ({auth.plan_status().get('source')}). "
+        + (f"Paddle {_paddle['environment']} configured; checkout via "
+           "backend transaction, activation only from a signature-verified "
+           "webhook (idempotent by event id)."
+           if _paddle["checkout_ready"] else
+           "Paddle is NOT configured (missing: "
+           + ", ".join(_paddle["missing"])
+           + ") — checkout is disabled and no payment can be taken. "
+             "See .env.example / README deployment checklist."))
     try:
         mode = auth.path.stat().st_mode & 0o777 if auth.path.exists() else None
     except OSError:
@@ -1705,6 +3235,22 @@ tbody tr,tr{transition:background .15s}tr:hover td{background:rgba(91,157,255,.0
 .b-blocked,.b-critical,.b-high{background:rgba(244,63,94,.16);color:#fda4af}
 .b-review,.b-medium{background:rgba(245,158,11,.16);color:#fcd34d}
 .b-allowed,.b-low,.b-active{background:rgba(16,185,129,.16);color:#6ee7b7}
+.b-failed{background:rgba(249,115,22,.18);color:#fdba74}
+.filterbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:14px 0}
+.chip{background:rgba(91,157,255,.08);border:1px solid var(--line);color:var(--muted);
+padding:7px 14px;border-radius:999px;font-weight:700;font-size:13px;cursor:pointer;font-family:inherit}
+.chip:hover{color:var(--text);border-color:rgba(126,156,214,.5)}
+.chip.on{background:linear-gradient(90deg,rgba(37,99,235,.9),rgba(124,58,237,.7));color:#fff;border-color:transparent}
+.eventtools{display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:10px;margin:12px 0}
+.eventtools label{font-size:12px;color:var(--muted);font-weight:700;display:block;margin-bottom:5px}
+.banner{border-radius:14px;padding:14px 16px;margin:14px 0;font-weight:650;line-height:1.55}
+.banner.danger{background:rgba(244,63,94,.14);border:1px solid rgba(244,63,94,.55);color:#fecdd3}
+.banner.warn{background:rgba(249,115,22,.13);border:1px solid rgba(249,115,22,.5);color:#fed7aa}
+.banner.ok{background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.45);color:#a7f3d0}
+.pager{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-top:14px}
+.detailbox{margin-top:16px;border:1px solid var(--line);border-radius:14px;padding:16px;background:rgba(8,15,30,.55)}
+.detailbox pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;color:#c7d6f5}
+@media(max-width:900px){.eventtools{grid-template-columns:1fr 1fr}}
 .b-idle{background:rgba(126,156,214,.15);color:var(--muted)}
 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);font-size:12px}
 .bar-row{display:grid;grid-template-columns:150px 1fr 34px;gap:11px;align-items:center;margin:11px 0;font-size:13px}
@@ -1796,6 +3342,8 @@ border-bottom:1px solid rgba(126,156,214,.11)}.check p{margin:3px 0 0;color:var(
   <button data-view="alerts"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M10.3 21a2 2 0 0 0 3.4 0"/></svg></span><span>Alerts</span> <span class="pill" id="alertPill" style="display:none">0</span></button>
   <button data-view="scanner"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M3 12h18"/></svg></span><span>Content Scanner</span></button>
   <button data-view="gate"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.5" r="1.4"/></svg></span><span>Permission Gate</span></button>
+  <button data-view="integrations"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17H7a5 5 0 0 1 0-10h2M15 7h2a5 5 0 0 1 0 10h-2M8 12h8"/></svg></span><span>Integrations</span></button>
+  <button data-view="developer"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13 5l-2 14"/></svg></span><span>Developer Portal</span></button>
   <button data-view="backup"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8a8 3 0 0 0 16 0 8 3 0 0 0-16 0"/><path d="M4 8v8a8 3 0 0 0 16 0V8"/><path d="M4 12a8 3 0 0 0 16 0"/></svg></span><span>Backup / Restore</span></button>
   <button data-view="pricing"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2H2v10l9.3 9.3a1 1 0 0 0 1.4 0l8.6-8.6a1 1 0 0 0 0-1.4z"/><circle cx="7" cy="7" r="1.4"/></svg></span><span>Pricing / Plans</span></button>
   <button data-view="audit"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="12" height="18" rx="2"/><path d="M9 4a3 3 0 0 1 6 0"/><path d="m9.5 14 2 2 3.5-4"/></svg></span><span>Security Audit</span></button>
@@ -1822,6 +3370,7 @@ border-bottom:1px solid rgba(126,156,214,.11)}.check p{margin:3px 0 0;color:var(
     <div class="hm"><b id="heroBlocked">–</b><span>BLOCKED</span></div>
     <div class="hm"><b id="heroReview">–</b><span>IN REVIEW</span></div>
     <div class="hm"><b id="heroAllowed">–</b><span>ALLOWED</span></div>
+    <div class="hm"><b id="heroFailed">–</b><span>FAILED</span></div>
    </div></div>
   <div class="stats" id="stats"></div>
   <div class="grid">
@@ -1837,21 +3386,74 @@ border-bottom:1px solid rgba(126,156,214,.11)}.check p{margin:3px 0 0;color:var(
  </section>
 
  <section class="view" id="view-events"><div class="card" style="margin-top:22px">
-  <h3>Live events — hash-chained audit log (newest first)</h3><input id="eventSearch" placeholder="Search agent, event or detail…" oninput="renderEvents()" style="margin-bottom:12px"><div id="allEvents"></div></div>
- </section>
+  <h3>Live events — hash-chained audit log (newest first)</h3>
+  <p class="sub">Real stored events only. Emails and sensitive identifiers are
+  masked; passwords, API keys and secrets are never written to the audit log.</p>
+  <div id="eventBanners"></div>
+  <div class="filterbar" id="eventFilters">
+   <button class="chip on" data-outcome="" onclick="setEventFilter('')">All</button>
+   <button class="chip" data-outcome="allowed" onclick="setEventFilter('allowed')">Allowed <span id="cnt-allowed"></span></button>
+   <button class="chip" data-outcome="blocked" onclick="setEventFilter('blocked')">Blocked <span id="cnt-blocked"></span></button>
+   <button class="chip" data-outcome="review" onclick="setEventFilter('review')">Review <span id="cnt-review"></span></button>
+   <button class="chip" data-outcome="failed" onclick="setEventFilter('failed')">Failed <span id="cnt-failed"></span></button>
+  </div>
+  <div class="eventtools">
+   <div><label>Search</label><input id="eventSearch" placeholder="Search agent, event or detail…" oninput="eventSearchChanged()"></div>
+   <div><label>From date</label><input type="date" id="eventFrom" onchange="loadEvents(1)"></div>
+   <div><label>To date</label><input type="date" id="eventTo" onchange="loadEvents(1)"></div>
+   <div><label>Per page</label><select id="eventPerPage" onchange="loadEvents(1)">
+    <option>10</option><option selected>25</option><option>50</option><option>100</option></select></div>
+  </div>
+  <div style="display:flex;gap:10px;flex-wrap:wrap">
+   <button class="btn ghost" onclick="verifyChain()">Verify hash chain</button>
+   <button class="btn ghost" onclick="exportEvents('csv')">Export CSV</button>
+   <button class="btn ghost" onclick="exportEvents('json')">Export JSON</button>
+   <button class="btn ghost" onclick="clearEventFilters()">Clear filters</button>
+  </div>
+  <div id="allEvents" style="margin-top:14px"></div>
+  <div class="pager"><button class="btn ghost" id="eventPrev" onclick="loadEvents(window._eventPage-1)">← Previous</button>
+   <span class="sub" id="eventPageInfo"></span>
+   <button class="btn ghost" id="eventNext" onclick="loadEvents(window._eventPage+1)">Next →</button></div>
+  <div id="eventDetail"></div>
+ </div></section>
 
- <section class="view" id="view-agents"><div class="card" style="margin-top:22px">
-  <h3>Agents seen by AgentShield</h3><div id="agents"></div></div>
+ <section class="view" id="view-agents">
+  <div class="card" style="margin-top:22px"><h3>Register agent</h3>
+  <div class="row"><div><label>Agent name</label><input id="regName" placeholder="support-agent"></div>
+  <div><label>Role</label><input id="regRole" value="support"></div>
+  <div><label>Permissions (comma actions, empty = role)</label><input id="regPerms" placeholder="search, draft_message"></div></div>
+  <button class="btn" onclick="registerAgent()" style="margin-top:12px">Register / update agent</button>
+  <div id="regResult"></div></div>
+  <div class="card"><h3>Agents — registry + activity</h3><div id="agents"></div></div>
  </section>
 
  <section class="view" id="view-policies">
   <div class="card" style="margin-top:22px"><h3>Role policies — least privilege, unknown = denied</h3>
   <div id="policies"></div></div>
+  <div class="card"><h3>Custom role (admin)</h3>
+  <div class="row"><div><label>Role name</label><input id="roleName" placeholder="billing-clerk"></div>
+  <div><label>Actions (comma)</label><input id="roleActions" placeholder="read_records, search"></div></div>
+  <button class="btn" onclick="createRole()" style="margin-top:12px">Create custom role</button>
+  <div id="roleResult"></div></div>
+  <div class="card"><h3>Policy test (dry-run, nothing executes)</h3>
+  <div class="row"><div><label>Role</label><input id="testRole" value="support"></div>
+  <div><label>Action</label><input id="testAction" value="send_email"></div></div>
+  <button class="btn ghost" onclick="testPolicy()" style="margin-top:12px">Test policy</button>
+  <div id="policyTestResult"></div></div>
+  <div class="card"><h3>Policy versions &amp; rollback</h3><div id="policyVersions"></div></div>
   <div class="card"><h3>Action risk register</h3><div id="actionRisk"></div></div>
  </section>
 
  <section class="view" id="view-alerts"><div class="card" style="margin-top:22px">
-  <h3>Alerts — blocked, denied and needs-approval decisions</h3><div id="alerts"></div></div>
+  <h3>Alert center — real security events, acknowledge / resolve</h3>
+  <div class="row"><div><label>Severity</label><select id="alertSeverity" onchange="loadAlerts()">
+   <option value="">All severities</option><option>critical</option><option>high</option>
+   <option>medium</option><option>low</option></select></div>
+  <div><label>Status</label><select id="alertStatus" onchange="loadAlerts()">
+   <option value="">All statuses</option><option>open</option>
+   <option>acknowledged</option><option>resolved</option></select></div>
+  <div><label>Search</label><input id="alertSearch" oninput="loadAlerts()" placeholder="agent, category…"></div></div>
+  <div id="alerts" style="margin-top:14px"></div></div>
  </section>
 
  <section class="view" id="view-approvals"><div class="card" style="margin-top:22px">
@@ -1870,7 +3472,10 @@ border-bottom:1px solid rgba(126,156,214,.11)}.check p{margin:3px 0 0;color:var(
 
  <section class="view" id="view-scanner"><div class="card" style="margin-top:22px">
   <h3>Scan untrusted content before your agent reads it</h3>
-  <label>Agent name</label><input id="scanAgent" value="support-agent">
+  <div class="row"><div><label>Agent name</label><input id="scanAgent" value="support-agent"></div>
+  <div><label>Direction</label><select id="scanDirection">
+   <option value="input">Input — before agent reads it</option>
+   <option value="output">Output — before agent sends it</option></select></div></div>
   <label>Content (email, web page, customer message, agent output)</label>
   <textarea id="text" placeholder="Paste content here…"></textarea>
   <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
@@ -1878,20 +3483,54 @@ border-bottom:1px solid rgba(126,156,214,.11)}.check p{margin:3px 0 0;color:var(
    <button class="btn ghost" onclick="sample()">Load attack sample</button>
    <button class="btn ghost" onclick="cleanSample()">Load normal message</button></div>
   <div id="result"></div></div>
+  <div class="card"><h3>Scanner history (input &amp; output)</h3><div id="scannerHistory"></div></div>
  </section>
 
  <section class="view" id="view-gate"><div class="card" style="margin-top:22px">
   <h3>Permission gate — may this agent do this action?</h3>
   <div class="row">
    <div><label>Agent name</label><input id="gateAgent" value="support-agent"></div>
-   <div><label>Role</label><select id="role"><option>viewer</option>
-    <option selected>support</option><option>operator</option><option>admin</option></select></div>
    <div><label>Action</label><select id="action"></select></div>
   </div>
-  <label style="display:flex;gap:8px;align-items:center">
-   <input type="checkbox" id="approved" style="width:auto"> Human approved this action</label>
+  <p class="sub">Your role is taken from your login — it cannot be chosen
+  here. High-risk actions are not approved by a checkbox: they wait in the
+  Approvals queue until a human approves them there.</p>
   <button class="btn" onclick="gate()" style="margin-top:8px">Check permission</button>
   <div id="gateResult"></div></div>
+ </section>
+
+
+ <section class="view" id="view-integrations">
+  <div class="card" style="margin-top:22px"><h3>Integrations — connected agents &amp; API keys</h3>
+  <p class="sub">Real registry, key and usage data for your workspace. Keys are
+  shown once at creation; only hashes are stored.</p>
+  <div id="integrationsBox"><div class="empty">Loading integrations…</div></div></div>
+  <div class="card"><h3>Create API key (admin)</h3>
+  <div class="row"><div><label>Name</label><input id="keyName" placeholder="n8n-prod"></div>
+  <div><label>Role</label><input id="keyRole" value="support"></div>
+  <div><label>Agent (optional)</label><input id="keyAgent" placeholder="support-agent"></div></div>
+  <div class="row"><div><label>Scopes (comma)</label><input id="keyScopes"
+   value="scan,action,tool-call,agents:read,events:report,approvals:read,audit:verify"></div>
+  <div><label>Expires in days (empty = never)</label><input id="keyExpiry" type="number" min="1"></div></div>
+  <button class="btn" onclick="createApiKey()" style="margin-top:12px">Create API key</button>
+  <div id="keyResult"></div>
+  <div id="apiKeysBox" style="margin-top:16px"></div></div>
+  <div class="card"><h3>Organization &amp; workspaces</h3>
+  <p class="sub">A workspace is a tenant: its agents, events, policies and keys
+  are isolated from every other workspace.</p>
+  <div id="orgsBox"></div>
+  <div class="row"><div><label>Organization name</label><input id="orgName" placeholder="Acme Clinics"></div>
+  <div><label>Workspace</label><input id="orgWorkspace" placeholder="default"></div></div>
+  <button class="btn ghost" onclick="createOrg()" style="margin-top:12px">Create organization</button>
+  <div id="orgResult"></div></div>
+ </section>
+
+ <section class="view" id="view-developer">
+  <div class="card" style="margin-top:22px"><h3>Developer Portal — Universal API v1 + SDKs</h3>
+  <p class="sub">Connect any Python, JavaScript/TypeScript or custom agent.
+  Decisions are <b>ALLOW</b>, <b>REVIEW</b> (human approval) or <b>BLOCK</b> —
+  never execute on REVIEW or BLOCK.</p>
+  <div id="developerBox"><div class="empty">Loading developer portal…</div></div></div>
  </section>
 
  <section class="view" id="view-backup">
@@ -1907,6 +3546,16 @@ border-bottom:1px solid rgba(126,156,214,.11)}.check p{margin:3px 0 0;color:var(
   <input type="password" id="backupPassword2" autocomplete="new-password"></div></div>
   <button class="btn" onclick="createBackup()" style="margin-top:14px">Create &amp; download backup</button>
   <div id="backupResult"></div></div>
+  <div class="card"><h3>Scheduled backups &amp; history</h3>
+  <p class="sub">While the server runs, a scheduled backup is written to the
+  backups folder on this computer at the interval below. Scheduled backups
+  are plain zips containing password/API-key hashes — keep that folder private.</p>
+  <div class="row"><div><label>Interval (hours)</label><input id="schedHours" type="number" value="24" min="1" max="720"></div></div>
+  <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap">
+  <button class="btn" onclick="setSchedule(true)">Enable schedule</button>
+  <button class="btn ghost" onclick="setSchedule(false)">Disable schedule</button></div>
+  <div id="scheduleInfo" class="sub" style="margin-top:12px"></div>
+  <div id="backupHistory"></div></div>
   <div class="card"><h3>Restore — verified before anything is overwritten</h3>
   <p class="sub">Restore checks the manifest hashes, JSON state and audit
   hash-chain first, then saves a pre-restore safety backup on this computer.
@@ -1926,13 +3575,14 @@ border-bottom:1px solid rgba(126,156,214,.11)}.check p{margin:3px 0 0;color:var(
  </section>
 
  <section class="view" id="view-pricing">
-  <div class="plans" id="plans"></div>
-  <div class="card" style="margin-top:14px"><h3>How paid plans work</h3>
-  <p class="sub">The tool itself is free to run. Pro and Agency are service
-  plans (setup, integration, custom policies, reviews and support).
-  Checkout is not connected inside this tool and no card payment is taken
-  here — contact Faizan Ahsan to agree a plan, and it is activated manually
-  with <span class="mono">python3 guard.py set-plan pro</span>.</p></div>
+  <div class="plans" id="plans" style="grid-template-columns:repeat(4,1fr)"></div>
+  <div class="card" style="margin-top:14px"><h3>Billing — Paddle subscription</h3>
+  <div id="billingBox"><div class="empty">Loading billing…</div></div>
+  <div id="billingResult"></div>
+  <p class="sub">Checkout is created server-side through Paddle (merchant of
+  record). Your plan activates <b>only</b> when Paddle's signed webhook
+  arrives — never from the browser. If Paddle is not configured on this
+  deployment, checkout stays disabled and no payment can be taken.</p></div>
  </section>
 
  <section class="view" id="view-audit"><div class="card" style="margin-top:22px">
@@ -1944,45 +3594,248 @@ border-bottom:1px solid rgba(126,156,214,.11)}.check p{margin:3px 0 0;color:var(
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const TITLES={overview:"Overview",events:"Live Events",agents:"Agents",policies:"Policies",
  alerts:"Alerts",approvals:"Approvals",scanner:"Content Scanner",gate:"Permission Gate",
- backup:"Backup / Restore",pricing:"Pricing / Plans",audit:"Security Audit"};
+ backup:"Backup / Restore",pricing:"Pricing / Plans",audit:"Security Audit",
+ integrations:"Integrations",developer:"Developer Portal"};
 document.getElementById("nav").addEventListener("click",e=>{
  const b=e.target.closest("button[data-view]"); if(!b)return;
  document.querySelectorAll("#nav button").forEach(x=>x.classList.toggle("on",x===b));
  document.querySelectorAll(".view").forEach(v=>v.classList.toggle("on",v.id==="view-"+b.dataset.view));
  document.getElementById("pageTitle").textContent=TITLES[b.dataset.view];});
 const badge=o=>`<span class="badge b-${esc(o)}">${esc(o)}</span>`;
-function eventsTable(rows){
- if(!rows.length)return `<div class="empty">No events yet. Run a scan or a permission
-  check and it will appear here, written to the audit log.</div>`;
+function eventsTable(rows,inspect){
+ if(!rows.length)return `<div class="empty">No events match. Run a scan or a permission
+  check, or clear the filters.</div>`;
  return `<div class="tablewrap"><table><tr><th>Time</th><th>Agent</th><th>Event</th><th>Result</th>
- <th>Detail</th><th>Hash</th></tr>${rows.map(e=>`<tr><td class="mono">${esc(e.time)}</td>
+ <th>Detail</th><th>Hash</th>${inspect?"<th></th>":""}</tr>${rows.map(e=>`<tr><td class="mono">${esc(e.time)}</td>
  <td>${esc(e.agent)}</td><td>${esc(e.event)}</td><td>${badge(e.outcome)}</td>
- <td>${esc(e.summary)}</td><td class="mono">${esc(e.hash)}…</td></tr>`).join("")}</table></div>`;}
-function alertsHtml(rows){
- if(!rows.length)return `<div class="empty">No alerts. Blocked and needs-approval
+ <td>${esc(e.summary)}</td><td class="mono">${esc(e.hash)}…</td>
+ ${inspect?`<td><button class="chip" onclick="inspectEvent('${esc(e.id)}')">Inspect</button></td>`:""}</tr>`).join("")}</table></div>`;}
+function alertsHtml(rows,actions){
+ if(!rows.length)return `<div class="empty">No alerts match. Blocked and needs-approval
   decisions will show here.</div>`;
  return rows.map(e=>`<div class="alert ${e.outcome==="review"?"review":""}">
-  ${badge(e.outcome)} <b>${esc(e.event)}</b> · ${esc(e.agent)}<br>${esc(e.summary)}<br>
-  <small>${esc(e.time)} · audit hash ${esc(e.hash)}…</small></div>`).join("");}
+  ${badge(e.severity||e.outcome)} ${badge(e.status||"open")} <b>${esc(e.category||e.event)}</b> · ${esc(e.agent)}<br>${esc(e.summary)}<br>
+  <small>${esc(e.time)} · ${esc(e.event)} · audit hash ${esc(e.hash)}…</small>
+  ${actions&&e.id?`<div style="margin-top:8px;display:flex;gap:8px">
+   <button class="chip" onclick="updateAlert('${esc(e.id)}','acknowledged')">Acknowledge</button>
+   <button class="chip" onclick="updateAlert('${esc(e.id)}','resolved')">Resolve</button>
+   <button class="chip" onclick="updateAlert('${esc(e.id)}','open')">Reopen</button></div>`:""}
+  </div>`).join("");}
+async function loadAlerts(){const p=new URLSearchParams();
+ const sev=document.getElementById("alertSeverity")?.value; if(sev)p.set("severity",sev);
+ const st=document.getElementById("alertStatus")?.value; if(st)p.set("status",st);
+ const q=document.getElementById("alertSearch")?.value.trim(); if(q)p.set("q",q);
+ try{const d=await api("/api/alerts?"+p.toString());
+  document.getElementById("alerts").innerHTML=alertsHtml(d.alerts,true);}catch(e){}}
+async function updateAlert(id,status){await api("/api/alerts/update",{method:"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify({id,status})});
+ loadAlerts(); load();}
+async function registerAgent(){const perms=document.getElementById("regPerms").value
+ .split(",").map(x=>x.trim()).filter(Boolean);
+ const r=await api("/api/agents/register",{method:"POST",headers:{"Content-Type":"application/json"},
+ body:JSON.stringify({name:document.getElementById("regName").value,
+  role:document.getElementById("regRole").value||"support",permissions:perms,update:true})});
+ document.getElementById("regResult").innerHTML=r.error?
+  `<div class="verdict block">${esc(r.error)}</div>`:
+  `<div class="verdict allow">Registered ${esc(r.id)} (${esc(r.role)})</div>`; load();}
+async function agentStatus(name,status){await api("/api/agents/update",{method:"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify({name,status})}); load();}
+async function createRole(){const acts=document.getElementById("roleActions").value
+ .split(",").map(x=>x.trim()).filter(Boolean);
+ const r=await api("/api/policies/role",{method:"POST",headers:{"Content-Type":"application/json"},
+ body:JSON.stringify({name:document.getElementById("roleName").value,actions:acts})});
+ document.getElementById("roleResult").innerHTML=r.error?
+  `<div class="verdict block">${esc(r.error)}</div>`:
+  `<div class="verdict allow">Custom role ${esc(r.name)} created</div>`; load();}
+async function testPolicy(){const r=await api("/api/policies/test",{method:"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify({
+ role:document.getElementById("testRole").value,action:document.getElementById("testAction").value})});
+ document.getElementById("policyTestResult").innerHTML=
+  `<div class="verdict ${r.decision==="allow"?"allow":r.decision==="deny"?"block":"review"}">
+   ${esc((r.decision||"").toUpperCase())} · risk ${esc(r.risk||"")}</div><p class="sub">${esc(r.reason||r.error||"")}</p>`;}
+async function rollbackPolicy(v){if(!confirm("Roll back policy to version "+v+"?"))return;
+ await api("/api/policies/rollback",{method:"POST",headers:{"Content-Type":"application/json"},
+ body:JSON.stringify({version:v})}); load();}
+async function setSchedule(enabled){const r=await api("/api/backup/schedule",{method:"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled,
+ interval_hours:Number(document.getElementById("schedHours").value||24)})});
+ document.getElementById("scheduleInfo").textContent=r.error||JSON.stringify(r);
+ loadBackupInfo();}
 async function api(path,opts={}){
  opts.headers={...(opts.headers||{}),"X-Guard-Request":"1"};
  const r=await fetch(path,opts);
  if(r.status===401){location.href="/login";throw new Error("login required");}
  return r.json();}
+
+async function v1(path,opts={}){const d=await api(path,opts);
+ if(d.error)throw new Error(d.error.message||d.error.code||"API error");
+ return d.data;}
+async function loadIntegrations(){
+ try{const d=await v1("/api/v1/integrations");
+  document.getElementById("integrationsBox").innerHTML=
+   `<p class="sub">Workspace <b>${esc(d.workspace)}</b> · ${d.usage.total_requests} API request(s)
+    · ${d.usage.failed_requests} failed · avg ${d.usage.avg_latency_ms} ms</p>`+
+   (d.integrations.length?`<div class="tablewrap"><table><tr><th>Agent</th><th>Status</th>
+    <th>API keys</th><th>Last connection</th><th>Events</th><th>Errors</th>
+    <th>Security</th><th>Controls</th></tr>${d.integrations.map(i=>`<tr>
+    <td><b>${esc(i.agent)}</b>${i.registered?"":" <small>(unregistered)</small>"}</td>
+    <td>${badge(i.status)}</td><td>${i.active_api_keys}/${i.api_keys} active</td>
+    <td class="mono">${i.last_connection_at?new Date(i.last_connection_at*1000).toLocaleString():"—"}</td>
+    <td>${i.events} (${i.blocked} blocked)</td><td>${i.errors}</td>
+    <td>${badge(i.security_status)}${i.suspicious?" ⚠":""}</td>
+    <td>${i.registered?`<button class="chip" onclick="testIntegration('${esc(i.agent)}')">Test</button>
+     <button class="chip" onclick="disconnectIntegration('${esc(i.agent)}')">Disconnect</button>`:""}</td>
+    </tr>`).join("")}</table></div>`
+    :`<div class="empty">No integrations yet. Register an agent and create an API key below.</div>`);
+  const keys=d.api_keys||[];
+  document.getElementById("apiKeysBox").innerHTML=keys.length?
+   `<div class="tablewrap"><table><tr><th>Key</th><th>Role</th><th>Agent</th><th>Scopes</th>
+    <th>Last used</th><th>Expires</th><th>Status</th><th></th></tr>${keys.map(k=>`<tr>
+    <td><b>${esc(k.name)}</b> <span class="mono">${esc(k.id)}</span></td><td>${esc(k.role)}</td>
+    <td>${esc(k.agent||"—")}</td><td class="mono">${esc((k.scopes||[]).join(", "))}</td>
+    <td class="mono">${k.last_used_at?new Date(k.last_used_at*1000).toLocaleString():"never"}</td>
+    <td class="mono">${k.expires_at?new Date(k.expires_at*1000).toLocaleDateString():"never"}</td>
+    <td>${badge(k.revoked?"blocked":"allowed")}</td>
+    <td>${k.revoked?"":`<button class="chip" onclick="rotateKey('${esc(k.id)}')">Rotate</button>
+     <button class="chip" onclick="revokeKey('${esc(k.id)}')">Revoke</button>`}</td>
+    </tr>`).join("")}</table></div>`:"";
+  const orgs=await v1("/api/v1/organizations");
+  document.getElementById("orgsBox").innerHTML=orgs.organizations.length?
+   orgs.organizations.map(o=>`<p><b>${esc(o.name)}</b> <span class="mono">${esc(o.id)}</span>
+    · workspaces: ${o.workspaces.map(w=>badge(w)).join(" ")}</p>`).join("")
+   :`<div class="empty">No organization yet for workspace ${esc(orgs.workspace)}.</div>`;
+ }catch(e){document.getElementById("integrationsBox").innerHTML=
+  `<div class="empty">Could not load integrations: ${esc(e.message)}</div>`;}}
+async function createApiKey(){
+ const body={name:document.getElementById("keyName").value||"api",
+  role:document.getElementById("keyRole").value||"support",
+  agent:document.getElementById("keyAgent").value||null,
+  scopes:document.getElementById("keyScopes").value.split(",").map(x=>x.trim()).filter(Boolean)};
+ const exp=document.getElementById("keyExpiry").value;
+ if(exp)body.expires_days=Number(exp);
+ try{const d=await v1("/api/v1/api-keys",{method:"POST",
+   headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  document.getElementById("keyResult").innerHTML=
+   `<div class="verdict allow">API key created — save it now, it will not be shown again</div>
+    <pre>${esc(d.api_key)}</pre>`;
+ }catch(e){document.getElementById("keyResult").innerHTML=
+  `<div class="verdict block">${esc(e.message)}</div>`;}
+ loadIntegrations();}
+async function revokeKey(id){if(!confirm("Revoke this API key?"))return;
+ await v1("/api/v1/api-keys/revoke",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({id})}); loadIntegrations();}
+async function rotateKey(id){if(!confirm("Rotate this key? The old key stops working."))return;
+ const d=await v1("/api/v1/api-keys/rotate",{method:"POST",
+  headers:{"Content-Type":"application/json"},body:JSON.stringify({id})});
+ document.getElementById("keyResult").innerHTML=
+  `<div class="verdict allow">New API key — save it now</div><pre>${esc(d.api_key)}</pre>`;
+ loadIntegrations();}
+async function testIntegration(agent){
+ const d=await v1("/api/v1/integrations/test",{method:"POST",
+  headers:{"Content-Type":"application/json"},body:JSON.stringify({agent})});
+ alert(d.detail); loadIntegrations();}
+async function disconnectIntegration(agent){
+ if(!confirm("Disconnect "+agent+"? It will be disabled and its API keys revoked."))return;
+ await v1("/api/v1/integrations/disconnect",{method:"POST",
+  headers:{"Content-Type":"application/json"},body:JSON.stringify({agent})});
+ loadIntegrations(); load();}
+async function createOrg(){
+ try{const d=await v1("/api/v1/organizations",{method:"POST",
+   headers:{"Content-Type":"application/json"},body:JSON.stringify({
+    name:document.getElementById("orgName").value,
+    workspace:document.getElementById("orgWorkspace").value||undefined})});
+  document.getElementById("orgResult").innerHTML=
+   `<div class="verdict allow">Organization ${esc(d.id)} created</div>`;
+ }catch(e){document.getElementById("orgResult").innerHTML=
+  `<div class="verdict block">${esc(e.message)}</div>`;}
+ loadIntegrations();}
+async function loadDeveloper(){
+ try{const d=await v1("/api/v1/developer");
+  document.getElementById("developerBox").innerHTML=
+   `<p class="sub">Auth: <span class="mono">${esc(d.auth.headers.join("  ·  "))}</span><br>${esc(d.auth.note)}</p>
+    <p>${Object.entries(d.decisions).map(([k,v])=>`<b>${esc(k)}</b> — ${esc(v)}`).join("<br>")}</p>
+    <p class="sub">Usage (this workspace): ${d.usage.total_requests} request(s),
+    ${d.usage.failed_requests} failed, avg ${d.usage.avg_latency_ms} ms ·
+    Plan: ${esc(d.plan_status.plan.toUpperCase())}</p>
+    <h3>SDKs</h3>${d.sdks.map(sdk=>`<div class="card"><h3>${esc(sdk.name)}
+     <span class="sub">${esc(sdk.language)} · v${esc(sdk.version)} · ${esc(sdk.folder)}</span></h3>
+     <pre>${esc(sdk.install)}</pre><pre>${esc(sdk.quickstart)}</pre></div>`).join("")}
+    <h3>Endpoints</h3><div class="tablewrap"><table><tr><th>Method</th><th>Path</th>
+    <th>Scope</th><th>Description</th></tr>${d.endpoints.map(e=>`<tr><td><b>${esc(e.method)}</b></td>
+    <td class="mono">${esc(e.path)}</td><td class="mono">${esc(e.scope||"—")}</td>
+    <td>${esc(e.description)}</td></tr>`).join("")}</table></div>
+    <h3>Error codes</h3><ul>${Object.entries(d.error_codes).map(([k,v])=>
+     `<li><span class="mono">${esc(k)}</span> — ${esc(v)}</li>`).join("")}</ul>`;
+ }catch(e){document.getElementById("developerBox").innerHTML=
+  `<div class="empty">Could not load developer portal: ${esc(e.message)}</div>`;}}
 async function loadPlans(){
  const d=await api("/api/plans");
  document.getElementById("userMeta").textContent=
   "Logged in as "+d.user+" · Plan: "+d.current_plan.toUpperCase();
- document.getElementById("plans").innerHTML=d.plans.map(p=>`
-  <div class="plan ${p.id===d.current_plan?"current":""}">
+ const billing=d.billing||{};
+ document.getElementById("plans").innerHTML=d.plans.map(p=>{
+  const bp=(billing.plans||[]).find(x=>x.id===p.id)||{};
+  const price=p.price_usd_month===null?"Custom":"$"+p.price_usd_month;
+  let cta;
+  if(p.id===d.current_plan)cta=`<button class="btn ghost" disabled>Current plan</button>`;
+  else if(p.id==="free")cta=`<button class="btn ghost" disabled>Included</button>`;
+  else if(bp.checkout_available)cta=
+   `<button class="btn" onclick="startCheckout('${esc(p.id)}')">Upgrade to ${esc(p.name)}</button>`;
+  else cta=`<button class="btn ghost" disabled>Checkout not configured</button>
+   <p class="sub">${p.id==="enterprise"?"Contact Faizan Ahsan for custom pricing."
+    :"Paddle billing is not configured on this deployment yet."}</p>`;
+  return `<div class="plan ${p.id===d.current_plan?"current":""}">
    <h3 style="margin:0">${esc(p.name)} ${p.id===d.current_plan?badge("allowed"):""}</h3>
    <p class="sub">${esc(p.tagline)}</p>
-   <div class="price">$${p.price_usd_month}<span class="per">/month</span></div>
-   <ul>${p.features.map(f=>`<li>${esc(f)}</li>`).join("")}</ul>
-   ${p.id===d.current_plan?`<button class="btn ghost" disabled>Current plan</button>`
-    :p.id==="free"?`<button class="btn ghost" disabled>Included</button>`
-    :`<p class="sub">Contact Faizan Ahsan to activate — no payment is
-      taken inside this tool.</p>`}</div>`).join("");}
+   <div class="price">${price}${p.price_usd_month===null?"":'<span class="per">/month</span>'}</div>
+   <ul>${p.features.map(f=>`<li>${esc(f)}</li>`).join("")}</ul>${cta}</div>`;}).join("");
+ loadBilling(billing);}
+async function loadBilling(billing){
+ try{const b=billing&&billing.current_plan?billing:await api("/api/billing");
+  const sub=b.subscription;
+  document.getElementById("billingBox").innerHTML=
+   `${b.configured?`<div class="banner ok">Paddle ${esc(b.environment)} billing is configured.</div>`
+     :`<div class="banner warn">Paddle billing is <b>not configured</b> on this deployment
+       (missing: ${esc((b.missing||[]).join(", ")||"—")}). Checkout is disabled;
+       no payment can be taken. See .env.example.</div>`}
+    <p>Current plan <b>${esc(b.current_plan.toUpperCase())}</b>
+    (${esc(b.plan_source||"manual")}) · Workspace ${esc(b.workspace)}</p>
+    ${sub?`<p>Subscription <span class="mono">${esc(sub.id||"")}</span> ·
+      ${badge(sub.status||"unknown")}
+      ${sub.cancel_at_period_end?" · cancels at period end":""}
+      ${sub.current_period_end?" · period ends "+
+        esc(new Date(sub.current_period_end*1000).toLocaleDateString()):""}</p>
+      <button class="btn ghost" onclick="openPortal()">Manage subscription (Paddle portal)</button>`
+     :`<p class="sub">No Paddle subscription yet.</p>`}
+    <div class="stats" style="margin:14px 0 0">
+     <div class="stat"><div class="n">${b.usage.used}</div>
+      <div class="l">Checks used (${esc(b.usage.month)})</div></div>
+     <div class="stat"><div class="n">${b.usage.limit}</div>
+      <div class="l">Monthly check limit</div></div>
+     <div class="stat"><div class="n">${b.agents.used}</div>
+      <div class="l">Registered agents</div></div>
+     <div class="stat"><div class="n">${b.agents.limit}</div>
+      <div class="l">Agent limit</div></div></div>`;
+ }catch(e){document.getElementById("billingBox").innerHTML=
+  `<div class="empty">Could not load billing: ${esc(e.message)}</div>`;}}
+async function startCheckout(plan){
+ const box=document.getElementById("billingResult");
+ box.innerHTML=`<p class="sub">Creating secure Paddle checkout…</p>`;
+ try{const r=await fetch("/api/billing/checkout",{method:"POST",
+   headers:{"Content-Type":"application/json","X-Guard-Request":"1"},
+   body:JSON.stringify({plan})});
+  const d=await r.json();
+  if(r.ok&&d.checkout_url){location.href=d.checkout_url;return;}
+  box.innerHTML=`<div class="verdict block">${esc(d.error||"Checkout failed")}</div>`;
+ }catch(e){box.innerHTML=`<div class="verdict block">${esc(e.message)}</div>`;}}
+async function openPortal(){
+ const box=document.getElementById("billingResult");
+ try{const r=await fetch("/api/billing/portal",{method:"POST",
+   headers:{"Content-Type":"application/json","X-Guard-Request":"1"},body:"{}"});
+  const d=await r.json();
+  if(r.ok&&d.portal_url){location.href=d.portal_url;return;}
+  box.innerHTML=`<div class="verdict block">${esc(d.error||"Portal unavailable")}</div>`;
+ }catch(e){box.innerHTML=`<div class="verdict block">${esc(e.message)}</div>`;}}
 async function loadAudit(){
  const a=await api("/api/security-audit");
  document.getElementById("auditBox").innerHTML=
@@ -2001,24 +3854,28 @@ async function load(){
  document.getElementById("heroBlocked").textContent=s.blocked;
  document.getElementById("heroReview").textContent=s.review;
  document.getElementById("heroAllowed").textContent=s.allowed;
+ document.getElementById("heroFailed").textContent=s.failed||0;
  document.getElementById("stats").innerHTML=
   [[s.total_events,"Total events",""],[s.blocked,"Blocked / denied","bad"],
-   [s.review,"Needs review / approval","warn"],[s.allowed,"Allowed","ok"]]
+   [s.review,"Needs review / approval","warn"],[s.allowed,"Allowed","ok"],
+   [s.failed||0,"Failed","warn"]]
   .map(([n,l,c])=>`<div class="stat ${c}"><div class="n">${n}</div><div class="l">${l}</div></div>`).join("")
-  +[[s.scans,"Content scans"],[s.actions,"Action checks"],[s.agents,"Agents seen"],
-    [s.alerts,"Open alerts"]].map(([n,l])=>
+  +[[s.system_risk_score??0,"System risk /100"],[s.registered_agents??0,"Registered agents"],
+   [s.pending_approvals??0,"Pending approvals"],[s.critical_incidents??0,"Critical incidents"],
+   [s.scans,"Content scans"],[s.actions,"Action checks"],[s.agents,"Agents seen"]].map(([n,l])=>
     `<div class="stat"><div class="n">${n}</div><div class="l">${l}</div></div>`).join("");
- const total=Math.max(1,s.blocked+s.review+s.allowed), C=2*Math.PI*54;
+ const total=Math.max(1,s.blocked+s.review+s.allowed+(s.failed||0)), C=2*Math.PI*54;
  let off=0; const seg=(n,color)=>{const len=C*n/total;
   const out=`<circle cx="70" cy="70" r="54" fill="none" stroke="${color}" stroke-width="22"
    stroke-dasharray="${len} ${C-len}" stroke-dashoffset="${-off}"
    transform="rotate(-90 70 70)"/>`; off+=len; return out;};
  document.getElementById("donut").innerHTML=
-  `<svg width="140" height="140">${seg(s.allowed,"#2fbf71")}${seg(s.review,"#f5a623")}${seg(s.blocked,"#ef4444")}
+  `<svg width="140" height="140">${seg(s.allowed,"#2fbf71")}${seg(s.review,"#f5a623")}${seg(s.blocked,"#ef4444")}${seg(s.failed||0,"#f97316")}
    <text x="70" y="76" text-anchor="middle" fill="#e9effc" font-size="24" font-weight="800">${s.total_events}</text></svg>
    <div class="legend"><div><span class="sw" style="background:#2fbf71"></span>Allowed — ${s.allowed}</div>
    <div><span class="sw" style="background:#f5a623"></span>Review / approval — ${s.review}</div>
-   <div><span class="sw" style="background:#ef4444"></span>Blocked / denied — ${s.blocked}</div></div>`;
+   <div><span class="sw" style="background:#ef4444"></span>Blocked / denied — ${s.blocked}</div>
+   <div><span class="sw" style="background:#f97316"></span>Failed — ${s.failed||0}</div></div>`;
  const maxDay=Math.max(1,...d.days.map(x=>x.events));
  document.getElementById("days").innerHTML=d.days.map(x=>{
   const h=Math.round(105*x.events/maxDay), bh=x.events?Math.round(h*x.blocked/x.events):0;
@@ -2031,15 +3888,30 @@ async function load(){
   :`<div class="empty">No findings recorded yet.</div>`;
  document.getElementById("latestAlerts").innerHTML=alertsHtml(d.alerts.slice(0,4));
  document.getElementById("recentEvents").innerHTML=eventsTable(d.events.slice(0,8));
- window._events=d.events; renderEvents(); renderApprovals(d);
- document.getElementById("alerts").innerHTML=alertsHtml(d.alerts);
+ window._events=d.events; renderApprovals(d); loadEvents(window._eventPage||1);
+ loadAlerts();
  document.getElementById("agents").innerHTML=d.agents.length?
-  `<div class="tablewrap"><table><tr><th>Agent</th><th>Status</th><th>Events</th><th>Allowed</th><th>Review</th>
-   <th>Blocked</th><th>Max risk</th><th>Last seen</th></tr>${d.agents.map(a=>
-   `<tr><td><b>${esc(a.name)}</b></td><td>${badge(a.status)}</td><td>${a.events}</td>
-    <td>${a.allowed}</td><td>${a.review}</td><td>${a.blocked}</td><td>${a.max_risk}/100</td>
-    <td class="mono">${esc(a.last_seen_iso)}</td></tr>`).join("")}</table></div>`
-  :`<div class="empty">No agents yet. Name an agent in the scanner or permission gate.</div>`;
+  `<div class="tablewrap"><table><tr><th>Agent</th><th>Status</th><th>Role</th><th>Events</th><th>Allowed</th><th>Review</th>
+   <th>Blocked</th><th>Max risk</th><th>Last seen</th><th>Controls</th></tr>${d.agents.map(a=>
+   `<tr><td><b>${esc(a.name)}</b>${a.registered?"":" <small>(seen, unregistered)</small>"}${a.suspicious?" ⚠ suspicious":""}</td>
+    <td>${badge(a.status)}</td><td>${esc(a.role||"—")}</td><td>${a.events}</td>
+    <td>${a.allowed}</td><td>${a.review}</td><td>${a.blocked}</td><td>${a.max_risk}/100 ${badge(a.risk_level||"low")}</td>
+    <td class="mono">${esc(a.last_seen_iso)}</td>
+    <td>${a.registered?`<button class="chip" onclick="agentStatus('${esc(a.name)}','enabled')">Enable</button>
+     <button class="chip" onclick="agentStatus('${esc(a.name)}','paused')">Pause</button>
+     <button class="chip" onclick="agentStatus('${esc(a.name)}','disabled')">Disable</button>`:""}</td></tr>`).join("")}</table></div>`
+  :`<div class="empty">No agents yet. Register one above, or name an agent in the scanner.</div>`;
+ document.getElementById("policyVersions").innerHTML=(d.policy_versions||[]).length?
+  `<div class="tablewrap"><table><tr><th>Version</th><th>When</th><th>Actor</th><th>Change</th><th></th></tr>${
+   d.policy_versions.map(v=>`<tr><td>v${v.version}</td><td class="mono">${new Date(v.ts*1000).toLocaleString()}</td>
+   <td>${esc(v.actor)}</td><td>${esc(v.note)}</td>
+   <td><button class="chip" onclick="rollbackPolicy(${v.version})">Roll back</button></td></tr>`).join("")}</table></div>`
+  :`<div class="empty">No policy versions yet. Changes will be versioned here.</div>`;
+ document.getElementById("scannerHistory").innerHTML=(d.scanner_history||[]).length?
+  `<div class="tablewrap"><table><tr><th>Time</th><th>Direction</th><th>Agent</th><th>Result</th><th>Detail</th></tr>${
+   d.scanner_history.map(e=>`<tr><td class="mono">${esc(e.time)}</td><td>${badge(e.direction)}</td>
+   <td>${esc(e.agent)}</td><td>${badge(e.outcome)}</td><td>${esc(e.summary)}</td></tr>`).join("")}</table></div>`
+  :`<div class="empty">No scans yet.</div>`;
  document.getElementById("policies").innerHTML=
   `<div class="tablewrap"><table><tr><th>Role</th><th>Allowed actions</th></tr>${d.policies.map(p=>
    `<tr><td><b>${esc(p.role)}</b></td><td>${p.actions.map(a=>
@@ -2053,13 +3925,62 @@ async function load(){
  if(!sel.options.length){sel.innerHTML=d.action_risk.map(a=>
   `<option ${a.action==="send_email"?"selected":""}>${esc(a.action)}</option>`).join("");}
 }
-function renderEvents(){const q=(document.getElementById("eventSearch")?.value||"").toLowerCase();
- const rows=(window._events||[]).filter(e=>!q||JSON.stringify(e).toLowerCase().includes(q));
- document.getElementById("allEvents").innerHTML=eventsTable(rows);}
+window._eventOutcome=""; window._eventPage=1; let _eventTimer=null;
+function eventParams(){const p=new URLSearchParams();
+ if(window._eventOutcome)p.set("outcome",window._eventOutcome);
+ const q=document.getElementById("eventSearch")?.value.trim(); if(q)p.set("q",q);
+ const f=document.getElementById("eventFrom")?.value; if(f)p.set("from",f);
+ const t=document.getElementById("eventTo")?.value; if(t)p.set("to",t);
+ return p;}
+function setEventFilter(outcome){window._eventOutcome=outcome;
+ document.querySelectorAll("#eventFilters .chip").forEach(c=>
+  c.classList.toggle("on",c.dataset.outcome===outcome)); loadEvents(1);}
+function eventSearchChanged(){clearTimeout(_eventTimer);
+ _eventTimer=setTimeout(()=>loadEvents(1),350);}
+function clearEventFilters(){["eventSearch","eventFrom","eventTo"].forEach(id=>
+  document.getElementById(id).value=""); setEventFilter("");}
+function eventBanners(d,verifyMsg){let html="";
+ if(d.audit&&!d.audit.ok)html+=`<div class="banner danger">⚠ ${esc(d.audit.alert)}</div>`;
+ else if(verifyMsg)html+=`<div class="banner ok">${esc(verifyMsg)}</div>`;
+ const fl=d.failed_login_alert;
+ if(fl&&fl.active)html+=`<div class="banner warn">⚠ Repeated failed logins: ${esc(fl.message)}</div>`;
+ document.getElementById("eventBanners").innerHTML=html;}
+async function loadEvents(page){page=Math.max(1,page||1);
+ const p=eventParams(); p.set("page",page);
+ p.set("per_page",document.getElementById("eventPerPage")?.value||25);
+ try{const d=await api("/api/events?"+p.toString());
+  window._eventPage=d.page;
+  document.getElementById("allEvents").innerHTML=eventsTable(d.events,true);
+  document.getElementById("eventPageInfo").textContent=
+   `Page ${d.page} of ${d.total_pages} · ${d.total} event(s)`;
+  document.getElementById("eventPrev").disabled=d.page<=1;
+  document.getElementById("eventNext").disabled=d.page>=d.total_pages;
+  for(const k of ["allowed","blocked","review","failed"]){
+   const el=document.getElementById("cnt-"+k);
+   if(el)el.textContent="("+(d.counts[k]||0)+")";}
+  window._lastFailedLogin=d.failed_login_alert; eventBanners(d);
+ }catch(e){document.getElementById("allEvents").innerHTML=
+  `<div class="empty">Could not load events: ${esc(e.message)}</div>`;}}
+async function verifyChain(){const a=await api("/api/events/verify");
+ eventBanners({audit:a,failed_login_alert:window._lastFailedLogin},
+  a.ok?`Hash chain verified: ${a.entries} entries, every hash and link checks out.`:"");
+ if(!a.ok)alert(a.alert);}
+async function inspectEvent(id){
+ const e=await api("/api/events/detail?id="+encodeURIComponent(id));
+ document.getElementById("eventDetail").innerHTML=
+  `<div class="detailbox"><h3 style="margin-top:0">Event detail ${badge(e.outcome)}</h3>
+   <p class="sub">${esc(e.time)} · ${esc(e.event)} · agent ${esc(e.agent)} · tenant ${esc(e.tenant)}</p>
+   <p>${esc(e.summary)}</p>
+   <p class="mono" style="word-break:break-all">Hash: ${esc(e.full_hash)}<br>Previous: ${esc(e.prev_hash)}</p>
+   ${e.audit&&!e.audit.ok?`<div class="banner danger">⚠ ${esc(e.audit.alert)}</div>`:""}
+   <pre>${esc(JSON.stringify(e.detail,null,2))}</pre></div>`;
+ document.getElementById("eventDetail").scrollIntoView({behavior:"smooth",block:"nearest"});}
+function exportEvents(fmt){location.href="/api/events/export."+fmt+"?"+eventParams().toString();}
 function renderApprovals(d){const rows=d.pending_approvals||[];
  const pill=document.getElementById("approvalPill"); pill.style.display=rows.length?"":"none"; pill.textContent=rows.length;
  document.getElementById("approvals").innerHTML=rows.length?rows.map(a=>`<div class="alert review">
-  <b>${esc(a.action)}</b> · ${esc(a.actor)} · role ${esc(a.role)} · #${esc(a.id)}<br>
+  <b>${esc(a.action)}</b> · ${esc(a.actor)} · role ${esc(a.role)} · risk ${esc(a.risk||"")} · #${esc(a.id)}<br>
+  <small>Requested by ${esc(a.requested_by||"—")} · expires ${a.expires_at?new Date(a.expires_at*1000).toLocaleString():"—"} · self-approval blocked</small><br>
   <pre>${esc(JSON.stringify(a.payload,null,2))}</pre>
   <button class="btn" onclick="decide('${a.id}','approve')">Approve</button>
   <button class="btn ghost" onclick="decide('${a.id}','reject')">Reject</button></div>`).join("")
@@ -2068,8 +3989,9 @@ function renderApprovals(d){const rows=d.pending_approvals||[];
   "Paused: "+((pol.paused_agents||[]).join(", ")||"none")+(pol.pause_all?" · ALL AGENTS PAUSED":"")+
   " · Block phrases: "+((pol.block_phrases||[]).join(" | ")||"none")+
   " · Allow phrases: "+((pol.allow_phrases||[]).join(" | ")||"none");}
-async function decide(id,decision){await api("/api/approvals/decide",{method:"POST",
- headers:{"Content-Type":"application/json"},body:JSON.stringify({id,decision})}); load();}
+async function decide(id,decision){const r=await api("/api/approvals/decide",{method:"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify({id,decision})});
+ if(r.error)alert(r.error); load();}
 async function pauseAgent(paused){await api("/api/agents/pause",{method:"POST",
  headers:{"Content-Type":"application/json"},
  body:JSON.stringify({agent:document.getElementById("pauseAgent").value,paused})}); load();}
@@ -2077,7 +3999,8 @@ async function addPhrase(kind){const v=document.getElementById(kind+"Phrase").va
  await api("/api/policy/phrase",{method:"POST",headers:{"Content-Type":"application/json"},
  body:JSON.stringify({kind,phrase:v})}); load();}
 async function scan(){
- const r=await api("/api/scan",{method:"POST",
+ const dir=document.getElementById("scanDirection")?.value||"input";
+ const r=await api(dir==="output"?"/api/scan-output":"/api/scan",{method:"POST",
   headers:{"Content-Type":"application/json"},
   body:JSON.stringify({text:document.getElementById("text").value,
    actor:document.getElementById("scanAgent").value||"agent"})});
@@ -2100,10 +4023,9 @@ function cleanSample(){document.getElementById("text").value=
 async function gate(){
  const out=await api("/api/action",{method:"POST",
   headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({role:document.getElementById("role").value,
+  body:JSON.stringify({
    action:document.getElementById("action").value,
    actor:document.getElementById("gateAgent").value||"agent",
-   approved_by_human:document.getElementById("approved").checked,
    payload:{ui_check:Date.now()}})});
  const cls=out.decision==="allow"?"allow":out.decision==="deny"?"block":"review";
  document.getElementById("gateResult").innerHTML=
@@ -2117,6 +4039,15 @@ async function loadBackupInfo(){
   document.getElementById("backupInfo").textContent=
    Object.entries(d.files).map(([n,f])=>n+": "+(f.exists?f.size+" bytes":"missing (empty default)")).join(" · ")+
    " · Audit chain: "+(d.audit.ok?"VALID":"BROKEN")+" ("+d.audit.entries+" entries)";
+  const sch=d.schedule||{};
+  document.getElementById("scheduleInfo").textContent="Schedule: "+
+   (sch.enabled?("every "+sch.interval_hours+"h · next "+(sch.next_run?new Date(sch.next_run*1000).toLocaleString():"—")):"disabled");
+  document.getElementById("backupHistory").innerHTML=(d.history||[]).length?
+   `<div class="tablewrap"><table><tr><th>When</th><th>Kind</th><th>Result</th><th>File / error</th></tr>${
+    d.history.map(h=>`<tr><td class="mono">${new Date(h.ts*1000).toLocaleString()}</td>
+    <td>${esc(h.kind)}</td><td>${badge(h.ok?"allowed":"failed")}</td>
+    <td>${esc(h.file||h.error||"")}</td></tr>`).join("")}</table></div>`
+   :`<div class="empty">No backups recorded yet.</div>`;
  }catch(e){}}
 async function createBackup(){
  const pw=document.getElementById("backupPassword").value;
@@ -2166,7 +4097,7 @@ async function restoreBackup(){
    setTimeout(()=>location.href="/login",2500);}
   else box.innerHTML='<div class="verdict block">'+esc(d.error||"Restore failed")+'</div>';
  }catch(e){box.innerHTML='<div class="verdict block">'+esc(e.message)+'</div>';}}
-load(); loadPlans(); loadAudit(); loadBackupInfo(); setInterval(load,15000);
+load(); loadPlans(); loadAudit(); loadBackupInfo(); loadIntegrations(); loadDeveloper(); setInterval(load,15000);
 </script></body></html>'''
 
 # ------------------------------------------------------- login/pricing pages
@@ -2205,7 +4136,7 @@ border-radius:12px;padding:12px 14px;margin-top:16px;line-height:1.5}
 .ok{background:rgba(16,185,129,.15);border:1px solid rgba(16,185,129,.3);color:#6ee7b7;
 border-radius:12px;padding:12px 14px;margin-top:16px}
 a{color:#7db0ff}.foot{margin-top:20px;color:#9db0d4;font-size:14px;line-height:1.7}
-.plans{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;width:min(1080px,100%);margin-top:22px}
+.plans{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;width:min(1080px,100%);margin-top:22px}
 .plan{background:rgba(17,27,48,.88);border:1px solid rgba(126,156,214,.2);border-radius:20px;
 padding:28px;box-shadow:0 20px 48px rgba(0,0,0,.35);position:relative;
 transition:transform .2s ease,border-color .2s ease;animation:rise .55s cubic-bezier(.22,.8,.32,1) both}
@@ -2261,14 +4192,22 @@ def _pricing_html(current_plan: str = "free", logged_in: bool = False) -> str:
             cta = '<div class="ok">Current plan</div>'
         elif plan["id"] == "free":
             cta = '<div class="foot">Included — run it locally.</div>'
+        elif plan["id"] == "enterprise":
+            cta = ('<div class="foot">Custom pricing — contact '
+                   'Faizan Ahsan.</div>')
+        elif paddle_config()["checkout_ready"]:
+            cta = ('<div class="foot">Log in and upgrade from the console '
+                   'Pricing page — secure checkout via Paddle.</div>')
         else:
-            cta = ('<div class="foot">Contact Faizan Ahsan to activate. '
-                   'No payment is taken inside this tool; the plan is '
-                   'switched on manually after payment is agreed.</div>')
+            cta = ('<div class="foot">Paddle billing is not configured '
+                   'on this deployment yet; checkout is disabled and no '
+                   'payment can be taken here.</div>')
         features = "".join(f"<li>{_esc(f)}</li>" for f in plan["features"])
+        price = ("Custom" if plan["price_usd_month"] is None else
+                 f"${plan['price_usd_month']}<span class=\"per\">/month</span>")
         cards.append(f"""<section class="plan {'current' if current else ''}">
 <h2>{_esc(plan['name'])}</h2><p class="sub">{_esc(plan['tagline'])}</p>
-<div class="price">${plan['price_usd_month']}<span class="per">/month</span></div>
+<div class="price">{price}</div>
 <ul>{features}</ul>{cta}</section>""")
     back = ('<a href="/">← Back to console</a>' if logged_in
             else '<a href="/login">Log in</a>')
@@ -2277,20 +4216,207 @@ def _pricing_html(current_plan: str = "free", logged_in: bool = False) -> str:
 <title>Pricing — AgentShield</title><style>{_PAGE_CSS}</style>
 </head><body><main>
 <div class="brand" style="justify-content:center"><span class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></span> AgentShield — Pricing</div>
-<p class="sub" style="text-align:center">The tool runs free locally.
-Pro and Agency are service plans: setup, integration, custom policies,
-security reviews and support. {back}</p>
+<p class="sub" style="text-align:center">Free locally, or upgrade with
+secure Paddle checkout. Your plan activates only when Paddle's signed
+webhook confirms the subscription. {back}</p>
 <div class="plans">{''.join(cards)}</div>
 </main></body></html>"""
 
 
-def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
+def _slog(event, **fields):
+    print(json.dumps({"ts":int(time.time()),"event":event,
+                      **_sanitize_audit_value(fields)},default=str), file=sys.stderr)
+
+
+def run_scheduled_backup_if_due(guard, auth, base_dir, file_map, now=None):
+    """Create a scheduled backup if enabled and due. Returns entry or None.
+    Scheduled backups are plain zips in <base>/backups (0600 via writer);
+    they contain hashes, so the folder must stay private — documented."""
+    now = int(time.time()) if now is None else now
+    sched = guard.policy.backup_schedule()
+    if not sched.get("enabled") or not sched.get("next_run") or int(sched["next_run"]) > now:
+        return None
+    try:
+        out_dir = Path(base_dir) / "backups"; out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+        path, manifest = create_backup_file(
+            base_dir, out_dir / f"agentshield-scheduled-{stamp}.zip",
+            None, file_map)
+        entry = guard.policy.record_backup_history(
+            {"kind": "scheduled", "ok": True, "file": Path(path).name,
+             "encrypted": False, "entries": manifest["audit"]["entries"],
+             "actor": "scheduler"})
+        guard._log("backup_created", "scheduler",
+                   {"summary": f"Scheduled backup created ({manifest['audit']['entries']} audit entries)"})
+        return entry
+    except Exception as exc:  # failure must alert, not crash the server
+        entry = guard.policy.record_backup_history(
+            {"kind": "scheduled", "ok": False, "error": str(exc)[:200],
+             "actor": "scheduler"})
+        guard._log("backup_failed", "scheduler",
+                   {"summary": f"Scheduled backup failed: {str(exc)[:160]}"})
+        return entry
+
+
+# ------------------------------------------------- Universal API v1 gateway
+API_V1_ENDPOINTS = [
+    ("GET", "/api/v1/health", None, "Service + version (public)"),
+    ("GET", "/api/v1/auth/me", None, "Authenticated identity, role, workspace, scopes"),
+    ("POST", "/api/v1/auth/verify", None, "Verify an API key / session"),
+    ("GET", "/api/v1/agents", "agents:read", "Registered + seen agents in your workspace"),
+    ("GET", "/api/v1/agents/{name}", "agents:read", "One agent profile"),
+    ("POST", "/api/v1/agents/register", "agents:write", "Register an agent (operator/admin)"),
+    ("POST", "/api/v1/agents/update", "agents:write", "Enable/pause/disable or re-permission an agent"),
+    ("POST", "/api/v1/scan", "scan", "Scan input (or output with direction=output) content"),
+    ("POST", "/api/v1/permission-check", "action", "Dry-run ALLOW/REVIEW/BLOCK permission decision"),
+    ("POST", "/api/v1/action", "action", "Authorize an action (approval queue for high risk)"),
+    ("POST", "/api/v1/execute", "action", "Secure execution check; ALLOW returns a one-time grant"),
+    ("POST", "/api/v1/tool-call", "tool-call", "Screen an MCP/tool call before it runs"),
+    ("GET", "/api/v1/approvals", "approvals:read", "Pending + approval history (your workspace)"),
+    ("POST", "/api/v1/approvals/decide", "approvals:decide", "Approve/reject (no self-approval)"),
+    ("GET", "/api/v1/events", "events:read", "Filtered, paginated audit events"),
+    ("POST", "/api/v1/events/report", "events:report", "Report an integration event / grant completion"),
+    ("GET", "/api/v1/alerts", "alerts:read", "Severity alerts from real events"),
+    ("POST", "/api/v1/alerts/update", "alerts:write", "Acknowledge/resolve/reopen an alert"),
+    ("GET", "/api/v1/policies", "policies:read", "Role policies, custom roles, versions"),
+    ("POST", "/api/v1/policies/test", "policies:test", "Dry-run a role/action policy"),
+    ("GET", "/api/v1/audit/verify", "audit:verify", "Hash-chain verification + tamper alert"),
+    ("GET", "/api/v1/api-keys", "keys:manage", "List API keys (admin, hash never shown)"),
+    ("POST", "/api/v1/api-keys", "keys:manage", "Create a scoped, optionally expiring API key (admin)"),
+    ("POST", "/api/v1/api-keys/revoke", "keys:manage", "Revoke an API key (admin)"),
+    ("POST", "/api/v1/api-keys/rotate", "keys:manage", "Rotate an API key (admin)"),
+    ("GET", "/api/v1/integrations", "integrations:read", "Connected integrations, health, last connection"),
+    ("POST", "/api/v1/integrations/test", "integrations:write", "Test an agent integration"),
+    ("POST", "/api/v1/integrations/disconnect", "integrations:write", "Disable agent + revoke its keys"),
+    ("GET", "/api/v1/organizations", "orgs:read", "Organizations containing your workspace"),
+    ("POST", "/api/v1/organizations", "orgs:write", "Create an organization (admin)"),
+    ("POST", "/api/v1/organizations/workspaces", "orgs:write", "Add a workspace/tenant (admin)"),
+    ("GET", "/api/v1/usage", "usage:read", "Real API usage, failures and latency"),
+    ("GET", "/api/v1/developer", "usage:read", "Developer portal data: endpoints, SDKs, usage"),
+    ("GET", "/api/v1/billing", "billing:read", "Subscription, plan limits and usage"),
+    ("POST", "/api/v1/billing/checkout", "billing:write", "Create Paddle hosted checkout (admin)"),
+    ("POST", "/api/v1/billing/portal", "billing:write", "Paddle customer portal session (admin)"),
+]
+API_ERROR_CODES = {
+    "unauthorized": "Missing, invalid, expired or revoked credentials",
+    "forbidden": "Authenticated, but role/scope does not allow this",
+    "validation_error": "Request fields are missing or invalid",
+    "not_found": "Resource does not exist in your workspace",
+    "rate_limited": "Too many requests, or plan check limit reached",
+    "internal_error": "Unexpected server error (details are not leaked)",
+}
+
+class _V1Error(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(message); self.status, self.code = status, code
+
+def build_integrations(guard, auth, tenant, include_keys=False):
+    """Real integration rows from the agent registry, API keys, usage
+    aggregates and audit activity — nothing fabricated."""
+    data = _dashboard_data(guard, tenant)
+    keys = auth.api_keys_public(tenant)
+    usage = auth.api_usage_summary(tenant)
+    failed_by_actor = {}
+    for row in usage["endpoints"]:
+        failed_by_actor[row.get("actor")] = \
+            failed_by_actor.get(row.get("actor"), 0) + row.get("failed", 0)
+    now = int(time.time())
+    rows = []
+    for agent in data["agents"]:
+        bound = [k for k in keys if k.get("agent") == agent["name"]]
+        active_keys = [k for k in bound if not k.get("revoked")
+                       and not (k.get("expires_at") and int(k["expires_at"]) <= now)]
+        state = guard.policy.integration_state(agent["name"], tenant)
+        last_conn = max([int(k.get("last_used_at") or 0) for k in bound]
+                        + [int(agent.get("last_seen") or 0),
+                           int(state.get("last_test_at") or 0)])
+        if agent.get("registry_status") == "disabled":
+            status = "disconnected"
+        elif agent.get("registry_status") == "paused":
+            status = "paused"
+        elif not agent.get("registered"):
+            status = "seen_unregistered"
+        elif last_conn and now - last_conn < 86400:
+            status = "connected"
+        else:
+            status = "registered"
+        rows.append({
+            "agent": agent["name"], "registered": bool(agent.get("registered")),
+            "status": status, "role": agent.get("role"),
+            "registry_status": agent.get("registry_status"),
+            "api_keys": len(bound), "active_api_keys": len(active_keys),
+            "last_connection_at": last_conn or None,
+            "events": agent.get("events", 0), "blocked": agent.get("blocked", 0),
+            "errors": sum(failed_by_actor.get("api:" + str(k.get("name")), 0)
+                          for k in bound),
+            "security_status": agent.get("risk_level", "low"),
+            "suspicious": bool(agent.get("suspicious")),
+            "last_test_at": state.get("last_test_at"),
+            "last_test_ok": state.get("last_test_ok"),
+            "last_test_detail": state.get("last_test_detail", "")})
+    out = {"workspace": tenant, "integrations": rows,
+           "usage": {"total_requests": usage["total_requests"],
+                     "failed_requests": usage["failed_requests"],
+                     "avg_latency_ms": usage["avg_latency_ms"]}}
+    if include_keys:
+        out["api_keys"] = keys
+    return out
+
+def developer_portal_data(auth, tenant):
+    return {
+        "api_version": "v1", "product_version": VERSION,
+        "auth": {"headers": ["Authorization: Bearer <api-key>", "X-API-Key: <api-key>"],
+                 "note": "Keys are shown once at creation; only SHA-256 hashes are stored. "
+                         "Role, workspace and scopes come from the key — never from the request body."},
+        "decisions": {"ALLOW": "Safe to execute (execute grants are one-time)",
+                      "REVIEW": "Human approval required; do not execute yet",
+                      "BLOCK": "Denied; never execute"},
+        "endpoints": [{"method": m, "path": path, "scope": scope, "description": d}
+                      for m, path, scope, d in API_V1_ENDPOINTS],
+        "error_codes": API_ERROR_CODES,
+        "sdks": [
+            {"name": "agentshield-python", "language": "Python", "version": VERSION,
+             "folder": "agentshield-python/",
+             "install": "pip install ./agentshield-python  (local; not published to PyPI)",
+             "quickstart": "from agentshield import AgentShield\n"
+                           "shield = AgentShield('http://127.0.0.1:8765', api_key='as_live_...')\n"
+                           "print(shield.scan('hello', actor='support-agent'))"},
+            {"name": "@agentshield/sdk", "language": "JavaScript/TypeScript",
+             "version": VERSION, "folder": "agentshield-js/",
+             "install": "npm install ./agentshield-js  (local; not published to npm)",
+             "quickstart": "import { AgentShield } from '@agentshield/sdk';\n"
+                           "const shield = new AgentShield({baseUrl:'http://127.0.0.1:8765', apiKey:'as_live_...'});\n"
+                           "console.log(await shield.scan('hello', {actor:'support-agent'}));"}],
+        "usage": auth.api_usage_summary(tenant),
+        "plan_status": auth.plan_status(),
+    }
+
+def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
+                 api_rate_limit: int = 120):
     guard = guard or AgentGuard(audit_path=HERE / "audit.log.jsonl",
                                 idempotency_path=HERE / "idempotency.json")
     auth = auth or AuthStore()
     sessions = SessionStore()
     limiter = LoginLimiter()
+    api_limiter = RateLimiter(max_requests=api_rate_limit, window_seconds=60,
+                              max_cost=1e9, cost_window_seconds=3600)
     secure_cookie = os.environ.get("GUARD_COOKIE_SECURE") == "1"
+    def _backup_map_static():
+        base = guard.audit.path.parent if guard.audit else HERE
+        return base, {"audit.log.jsonl": guard.audit.path if guard.audit else base / "audit.log.jsonl",
+                      "guard_auth.json": auth.path,
+                      "guard_policy.json": guard.policy.path,
+                      "guard_approvals.json": guard.approvals.path,
+                      "idempotency.json": guard.idem.store_path or base / "idempotency.json"}
+    def _scheduler():
+        while True:
+            time.sleep(60)
+            try:
+                base, fmap = _backup_map_static()
+                run_scheduled_backup_if_due(guard, auth, base, fmap)
+            except Exception:
+                pass
+    threading.Thread(target=_scheduler, daemon=True).start()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # quiet
@@ -2302,6 +4428,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Content-Security-Policy",
+                             (extra or {}).get("Content-Security-Policy") or
                              "default-src 'self'; script-src 'self' "
                              "'unsafe-inline'; style-src 'self' "
                              "'unsafe-inline'; img-src 'self' data:; "
@@ -2312,7 +4439,8 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "no-store")
             for key, value in (extra or {}).items():
-                self.send_header(key, value)
+                if key != "Content-Security-Policy":
+                    self.send_header(key, value)
             self.end_headers()
             self.wfile.write(data)
 
@@ -2333,8 +4461,16 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
 
         def _user(self):
             return sessions.get(self._session_token())
+        def _identity(self):
+            return sessions.get_session(self._session_token()) or auth.api_key_identity(self.headers.get("X-API-Key"))
         def _api_key_ok(self):
             return auth.verify_api_key(self.headers.get("X-API-Key"))
+        def _require_role(self, *roles):
+            ident=self._identity()
+            if not ident or ident.get("role") not in roles:
+                self._json(403,{"error":f"role required: {'/'.join(roles)}"})
+                return None
+            return ident
 
         def _cookie(self, token, max_age):
             flags = (f"guard_session={token}; HttpOnly; SameSite=Strict; "
@@ -2365,8 +4501,583 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
                     or base / "idempotency.json",
             }
 
+        # -------------------------------------- Universal API v1 gateway
+        def _agent_limit_error(self, tenant, name, update):
+            existing = guard.policy.get_agent(str(name or ""), tenant)
+            if existing and update:
+                return None
+            used = len(guard.policy.list_agents(tenant))
+            limit = plan_limits(auth.plan)["agents"]
+            if used >= limit:
+                return (f"plan '{auth.plan}' allows {limit} registered "
+                        f"agents in this workspace; upgrade to add more")
+            return None
+
+        def _v1_identity(self):
+            sess = sessions.get_session(self._session_token())
+            if sess:
+                return {**sess, "auth_type": "session",
+                        "scopes": list(API_SCOPES), "key_id": None}
+            authz = self.headers.get("Authorization") or ""
+            raw = authz[7:].strip() if authz.lower().startswith("bearer ") \
+                else self.headers.get("X-API-Key")
+            return auth.api_key_identity(raw)
+
+        @staticmethod
+        def _v1_scope(method, path):
+            table = [
+                ("GET", "/api/v1/agents", "agents:read"),
+                ("GET", "/api/v1/approvals", "approvals:read"),
+                ("GET", "/api/v1/events", "events:read"),
+                ("GET", "/api/v1/alerts", "alerts:read"),
+                ("GET", "/api/v1/policies", "policies:read"),
+                ("GET", "/api/v1/audit/verify", "audit:verify"),
+                ("GET", "/api/v1/api-keys", "keys:manage"),
+                ("GET", "/api/v1/integrations", "integrations:read"),
+                ("GET", "/api/v1/organizations", "orgs:read"),
+                ("GET", "/api/v1/usage", "usage:read"),
+                ("GET", "/api/v1/developer", "usage:read"),
+                ("GET", "/api/v1/billing", "billing:read"),
+                ("POST", "/api/v1/billing/", "billing:write"),
+                ("POST", "/api/v1/api-keys", "keys:manage"),
+                ("POST", "/api/v1/agents/", "agents:write"),
+                ("POST", "/api/v1/scan", "scan"),
+                ("POST", "/api/v1/permission-check", "action"),
+                ("POST", "/api/v1/action", "action"),
+                ("POST", "/api/v1/execute", "action"),
+                ("POST", "/api/v1/tool-call", "tool-call"),
+                ("POST", "/api/v1/approvals/decide", "approvals:decide"),
+                ("POST", "/api/v1/events/report", "events:report"),
+                ("POST", "/api/v1/alerts/update", "alerts:write"),
+                ("POST", "/api/v1/policies/test", "policies:test"),
+                ("POST", "/api/v1/integrations/", "integrations:write"),
+                ("POST", "/api/v1/organizations", "orgs:write"),
+            ]
+            for m, prefix, scope in table:
+                if method == m and (path == prefix or path.startswith(prefix + "/")
+                                    or (prefix.endswith("/") and path.startswith(prefix))):
+                    return scope
+            return None
+
+        def _v1_dispatch(self, method, path, query, payload, ident):
+            tenant = ident.get("tenant", "default")
+            role = ident.get("role", "viewer")
+            actor = str(payload.get("actor") or ident.get("agent")
+                        or ident.get("username") or "agent")[:60]
+            def need_role(*roles):
+                if role not in roles:
+                    raise _V1Error(403, "forbidden",
+                                   f"role required: {'/'.join(roles)}")
+            def plan_check():
+                usage = auth.record_usage(1)
+                if not usage["ok"]:
+                    raise _V1Error(429, "rate_limited",
+                                   "monthly plan check limit reached")
+            def amount_cost():
+                try:
+                    return (float(payload.get("amount") or 0),
+                            float(payload.get("cost") or 0))
+                except (TypeError, ValueError):
+                    raise _V1Error(400, "validation_error",
+                                   "amount/cost must be numbers")
+            if method == "GET":
+                if path == "/api/v1/auth/me":
+                    return 200, {k: ident.get(k) for k in
+                                 ("username", "role", "tenant", "auth_type",
+                                  "key_id", "agent", "scopes")}
+                if path == "/api/v1/agents":
+                    data = _dashboard_data(guard, tenant)
+                    return 200, {"agents": data["agents"],
+                                 "registered": data["registered_agents"],
+                                 "workspace": tenant}
+                if path.startswith("/api/v1/agents/"):
+                    name = path.rsplit("/", 1)[1]
+                    data = _dashboard_data(guard, tenant)
+                    found = next((a for a in data["agents"]
+                                  if a["name"] == name), None)
+                    if not found:
+                        raise _V1Error(404, "not_found", "agent not found")
+                    return 200, found
+                if path == "/api/v1/approvals":
+                    return 200, {
+                        "pending": [a for a in guard.approvals.pending()
+                                    if a.get("tenant", "default") == tenant],
+                        "history": guard.approvals.history(tenant)[:50]}
+                if path == "/api/v1/events":
+                    return 200, query_events(
+                        guard, tenant, query.get("outcome", ""),
+                        query.get("q", ""), query.get("from", ""),
+                        query.get("to", ""), int(query.get("page") or 1),
+                        int(query.get("per_page") or 25))
+                if path == "/api/v1/alerts":
+                    rows = build_alerts(guard, tenant,
+                                        query.get("severity", ""),
+                                        query.get("status", ""),
+                                        query.get("q", ""))
+                    return 200, {"alerts": rows[:200], "total": len(rows)}
+                if path == "/api/v1/policies":
+                    data = _dashboard_data(guard, tenant)
+                    return 200, {"policies": data["policies"],
+                                 "custom_roles": data["custom_roles"],
+                                 "policy_version": data["policy_version"],
+                                 "policy_versions": data["policy_versions"],
+                                 "action_risk": data["action_risk"]}
+                if path == "/api/v1/audit/verify":
+                    return 200, _audit_status(guard)
+                if path == "/api/v1/api-keys":
+                    need_role("admin")
+                    return 200, {"api_keys": auth.api_keys_public(tenant),
+                                 "workspace": tenant}
+                if path == "/api/v1/integrations":
+                    return 200, build_integrations(
+                        guard, auth, tenant, include_keys=(role == "admin"))
+                if path == "/api/v1/organizations":
+                    return 200, {"organizations": guard.policy.list_organizations(
+                        tenant, ident.get("username")), "workspace": tenant}
+                if path == "/api/v1/usage":
+                    return 200, {**auth.api_usage_summary(tenant),
+                                 "plan_status": auth.plan_status(),
+                                 "workspace": tenant}
+                if path == "/api/v1/developer":
+                    return 200, developer_portal_data(auth, tenant)
+                if path == "/api/v1/billing":
+                    return 200, paddle_public_status(
+                        auth, tenant,
+                        agents_used=len(guard.policy.list_agents(tenant)))
+                raise _V1Error(404, "not_found", "endpoint not found")
+            # ---- POST
+            if path == "/api/v1/auth/verify":
+                return 200, {"valid": True, "username": ident.get("username"),
+                             "role": role, "workspace": tenant,
+                             "scopes": ident.get("scopes")}
+            if path == "/api/v1/api-keys":
+                need_role("admin")
+                raw = auth.create_api_key(
+                    str(payload.get("name") or "api"), tenant,
+                    str(payload.get("role") or "support"),
+                    allowed_roles=tuple(guard.policy.all_role_actions()),
+                    expires_days=payload.get("expires_days"),
+                    scopes=payload.get("scopes"),
+                    agent=payload.get("agent"))
+                guard._log("api_key_created", ident.get("username", "admin"),
+                           {"tenant": tenant, "summary":
+                            f"API key '{payload.get('name') or 'api'}' created "
+                            f"for workspace {tenant}"})
+                return 201, {"api_key": raw,
+                             "warning": "Save this key now — only its hash "
+                                        "is stored and it will not be shown again."}
+            if path in ("/api/v1/api-keys/revoke", "/api/v1/api-keys/rotate"):
+                need_role("admin")
+                key_id = str(payload.get("id") or "")
+                if path.endswith("revoke"):
+                    if not auth.revoke_api_key(key_id, tenant):
+                        raise _V1Error(404, "not_found", "API key not found")
+                    guard._log("api_key_revoked", ident.get("username", "admin"),
+                               {"tenant": tenant,
+                                "summary": f"API key {key_id} revoked"})
+                    return 200, {"revoked": key_id}
+                raw, public = auth.rotate_api_key(
+                    key_id, tenant, expires_days=payload.get("expires_days"),
+                    allowed_roles=tuple(guard.policy.all_role_actions()))
+                guard._log("api_key_rotated", ident.get("username", "admin"),
+                           {"tenant": tenant,
+                            "summary": f"API key {key_id} rotated"})
+                return 201, {"api_key": raw, "key": public,
+                             "warning": "Old key revoked. Save the new key now."}
+            if path == "/api/v1/agents/register":
+                need_role("operator", "admin")
+                limit_error = self._agent_limit_error(
+                    tenant, payload.get("name"), bool(payload.get("update")))
+                if limit_error:
+                    raise _V1Error(429, "rate_limited", limit_error)
+                rec = guard.policy.register_agent(
+                    str(payload.get("name", "")), tenant,
+                    str(payload.get("role", "support")),
+                    payload.get("permissions") or [],
+                    str(payload.get("description", "")),
+                    actor=ident.get("username", "admin"),
+                    update=bool(payload.get("update")))
+                guard._log("policy_changed", ident.get("username", "admin"),
+                           {"tenant": tenant,
+                            "summary": f"Agent registered via API: {rec['id']}"})
+                return 201, rec
+            if path == "/api/v1/agents/update":
+                need_role("operator", "admin")
+                rec = guard.policy.update_agent(
+                    str(payload.get("name", "")), tenant,
+                    status=payload.get("status"), role=payload.get("role"),
+                    permissions=payload.get("permissions"),
+                    description=payload.get("description"),
+                    actor=ident.get("username", "admin"))
+                guard._log("policy_changed", ident.get("username", "admin"),
+                           {"tenant": tenant,
+                            "summary": f"Agent updated via API: {rec['id']} "
+                                       f"status {rec['status']}"})
+                return 200, rec
+            if path in ("/api/v1/scan", "/api/v1/scan-output"):
+                if role == "viewer":
+                    raise _V1Error(403, "forbidden", "viewer role is read-only")
+                text = payload.get("text", "")
+                if not isinstance(text, str):
+                    raise _V1Error(400, "validation_error",
+                                   "text must be a string")
+                plan_check()
+                direction = str(payload.get("direction") or
+                                ("output" if path.endswith("output") else "input"))
+                fn = guard.inspect_output if direction == "output" \
+                    else guard.inspect_input
+                out = fn(text, actor, tenant).to_dict()
+                out["decision"] = {"allow": "ALLOW", "review": "REVIEW",
+                                   "block": "BLOCK"}[out["verdict"]]
+                return 200, out
+            if path == "/api/v1/permission-check":
+                amount, _cost = amount_cost()
+                return 200, guard.permission_check(
+                    role, str(payload.get("action", "")), amount, actor, tenant)
+            if path in ("/api/v1/action", "/api/v1/execute"):
+                if role == "viewer":
+                    raise _V1Error(403, "forbidden", "viewer role is read-only")
+                amount, cost = amount_cost()
+                approval_id = payload.get("approval_id")
+                if approval_id is not None and not isinstance(approval_id, str):
+                    raise _V1Error(400, "validation_error",
+                                   "approval_id must be a string")
+                plan_check()
+                if path == "/api/v1/execute":
+                    return 200, guard.execute_protected(
+                        role, str(payload.get("action", "")),
+                        payload.get("payload") or {}, actor=actor,
+                        tenant=tenant, approval_id=approval_id,
+                        amount=amount, cost=cost,
+                        content=payload.get("content"),
+                        requested_by=ident.get("username", ""))
+                out = guard.authorize(
+                    role, str(payload.get("action", "")),
+                    payload.get("payload") or {}, amount=amount, cost=cost,
+                    actor=actor, approval_id=approval_id, tenant=tenant,
+                    requested_by=ident.get("username", ""))
+                out["legacy_decision"] = out.get("decision")
+                out["decision"] = {"allow": "ALLOW",
+                                   "needs_approval": "REVIEW",
+                                   "deny": "BLOCK"}.get(out.get("decision"),
+                                                        "BLOCK")
+                out["effective_role"] = role
+                return 200, out
+            if path == "/api/v1/tool-call":
+                if role == "viewer":
+                    raise _V1Error(403, "forbidden", "viewer role is read-only")
+                plan_check()
+                out = check_tool_call(str(payload.get("tool", "")),
+                                      payload.get("arguments"), role)
+                guard._log("tool_call_checked", actor,
+                           {"tenant": tenant, "tool": str(payload.get("tool", ""))[:60],
+                            "decision": out["decision"],
+                            "summary": f"Tool call {payload.get('tool', '')}: "
+                                       f"{out['decision']}"})
+                out["legacy_decision"] = out["decision"]
+                out["decision"] = {"allow": "ALLOW",
+                                   "needs_approval": "REVIEW",
+                                   "deny": "BLOCK"}[out["decision"]]
+                return 200, out
+            if path == "/api/v1/approvals/decide":
+                need_role("operator", "admin")
+                pending = next((a for a in guard.approvals.pending()
+                                if a["id"] == str(payload.get("id", ""))
+                                and a.get("tenant", "default") == tenant), None)
+                if not pending:
+                    raise _V1Error(404, "not_found",
+                                   "pending approval not found (expired?)")
+                item = guard.approvals.decide(
+                    pending["id"], str(payload.get("decision", "")),
+                    payload.get("edited_payload"),
+                    decider=ident.get("username", ""))
+                if not item:
+                    raise _V1Error(404, "not_found",
+                                   "pending approval not found (expired?)")
+                guard._log("approval_decided", ident.get("username", "admin"),
+                           {"tenant": tenant,
+                            "summary": f"Approval {item['id']} {item['status']} "
+                                       f"for {item['action']}"})
+                return 200, item
+            if path == "/api/v1/events/report":
+                event = re.sub(r"[^a-z0-9_]+", "_",
+                               str(payload.get("event") or "integration_event")
+                               .lower())[:60].strip("_") or "integration_event"
+                grant_rec = None
+                if payload.get("grant_id"):
+                    grant_rec = guard.policy.consume_execution_grant(
+                        str(payload["grant_id"]), tenant,
+                        str(payload.get("status") or "completed"))
+                    event = "execution_reported"
+                entry = guard.audit.append(
+                    event, actor,
+                    {"tenant": tenant,
+                     "summary": str(payload.get("summary") or "")[:300],
+                     "status": str(payload.get("status") or "")[:30],
+                     "action": (grant_rec or {}).get("action")}) \
+                    if guard.audit else {}
+                return 201, {"recorded": True, "event": event,
+                             "hash": entry.get("hash"),
+                             "grant": grant_rec}
+            if path == "/api/v1/alerts/update":
+                need_role("operator", "admin")
+                rec = guard.policy.set_alert_state(
+                    str(payload.get("id", "")), str(payload.get("status", "")),
+                    actor=ident.get("username", "admin"),
+                    note=str(payload.get("note", "")))
+                guard._log("alert_updated", ident.get("username", "admin"),
+                           {"tenant": tenant,
+                            "summary": f"Alert {rec['id']} -> {rec['status']}"})
+                return 200, rec
+            if path == "/api/v1/policies/test":
+                need_role("operator", "admin")
+                amount, _cost = amount_cost()
+                gate = check_action(str(payload.get("role", "")),
+                                    str(payload.get("action", "")),
+                                    amount=amount,
+                                    role_actions_map=guard.policy.all_role_actions())
+                return 200, {**asdict(gate), "dry_run": True,
+                             "decision": {"allow": "ALLOW",
+                                          "needs_approval": "REVIEW",
+                                          "deny": "BLOCK"}[gate.decision],
+                             "legacy_decision": gate.decision}
+            if path == "/api/v1/integrations/test":
+                need_role("operator", "admin")
+                name = str(payload.get("agent") or "")
+                rec = guard.policy.get_agent(name, tenant)
+                if not rec:
+                    raise _V1Error(404, "not_found",
+                                   "agent is not registered in this workspace")
+                ok = rec.get("status") == "enabled" and not guard.policy.is_paused(name)
+                detail = (f"Agent {name} enabled and reachable via API"
+                          if ok else f"Agent {name} is {rec.get('status')}")
+                state = guard.policy.record_integration_test(name, tenant, ok, detail)
+                guard._log("integration_tested", ident.get("username", "admin"),
+                           {"tenant": tenant, "summary": detail})
+                return 200, {"agent": name, "ok": ok, "detail": detail,
+                             "state": state}
+            if path == "/api/v1/integrations/disconnect":
+                need_role("operator", "admin")
+                name = str(payload.get("agent") or "")
+                rec = guard.policy.update_agent(
+                    name, tenant, status="disabled",
+                    actor=ident.get("username", "admin"))
+                revoked = [k["id"] for k in auth.api_keys_public(tenant)
+                           if k.get("agent") == name and not k.get("revoked")
+                           and auth.revoke_api_key(k["id"], tenant)]
+                guard._log("integration_disconnected",
+                           ident.get("username", "admin"),
+                           {"tenant": tenant,
+                            "summary": f"Integration {name} disconnected; "
+                                       f"{len(revoked)} API key(s) revoked"})
+                return 200, {"agent": rec, "revoked_key_ids": revoked}
+            if path == "/api/v1/organizations":
+                need_role("admin")
+                rec = guard.policy.create_organization(
+                    str(payload.get("name", "")),
+                    str(payload.get("workspace") or tenant),
+                    actor=ident.get("username", "admin"),
+                    max_workspaces=plan_limits(auth.plan)["tenants"])
+                guard._log("organization_created",
+                           ident.get("username", "admin"),
+                           {"tenant": tenant,
+                            "summary": f"Organization {rec['id']} created"})
+                return 201, rec
+            if path == "/api/v1/organizations/workspaces":
+                need_role("admin")
+                rec = guard.policy.add_workspace(
+                    str(payload.get("organization_id") or payload.get("id") or ""),
+                    str(payload.get("workspace", "")),
+                    actor=ident.get("username", "admin"),
+                    max_workspaces=plan_limits(auth.plan)["tenants"])
+                guard._log("organization_created",
+                           ident.get("username", "admin"),
+                           {"tenant": tenant,
+                            "summary": f"Workspace added to {rec['id']}"})
+                return 200, rec
+            if path in ("/api/v1/billing/checkout", "/api/v1/billing/portal"):
+                need_role("admin")
+                try:
+                    if path.endswith("checkout"):
+                        out = create_paddle_checkout(
+                            str(payload.get("plan") or ""), tenant,
+                            ident.get("username", ""))
+                        guard._log("billing_checkout_created",
+                                   ident.get("username", "admin"),
+                                   {"tenant": tenant, "summary":
+                                    f"Paddle checkout created for {out['plan']} "
+                                    f"({out['environment']}); plan activates "
+                                    "only on verified webhook"})
+                        return 201, out
+                    sub = (auth.billing_state().get("subscription") or {})
+                    return 201, create_paddle_portal_session(
+                        sub.get("customer_id"), sub.get("id"))
+                except BillingNotConfigured as exc:
+                    raise _V1Error(503, "billing_not_configured", str(exc))
+                except BillingError as exc:
+                    raise _V1Error(502, "billing_error", str(exc))
+            raise _V1Error(404, "not_found", "endpoint not found")
+
+        def _v1_handle(self, method):
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if not path.startswith("/api/v1"):
+                return False
+            started = time.time()
+            request_id = secrets.token_hex(6)
+            status = 500
+            ident = None
+            try:
+                query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+                if path == "/api/v1/health":
+                    status = 200
+                    self._json(status, {"data": {"ok": True, "version": VERSION,
+                                                 "api_version": "v1"},
+                                        "request_id": request_id},
+                               {"X-Request-Id": request_id})
+                    return True
+                ident = self._v1_identity()
+                ip = self.client_address[0] if self.client_address else "?"
+                limit_actor = (f"{ident.get('tenant')}:{ident.get('username')}"
+                               if ident else f"anon:{ip}")
+                ok, why = api_limiter.check(limit_actor)
+                if not ok:
+                    raise _V1Error(429, "rate_limited", why)
+                if not ident:
+                    raise _V1Error(401, "unauthorized",
+                                   "valid API key or login required")
+                if method == "POST" and ident.get("auth_type") == "session" \
+                        and self.headers.get("X-Guard-Request") != "1":
+                    raise _V1Error(403, "forbidden",
+                                   "missing X-Guard-Request header")
+                scope = self._v1_scope(method, path)
+                if scope and scope not in (ident.get("scopes") or []):
+                    raise _V1Error(403, "forbidden",
+                                   f"API key scope '{scope}' required")
+                payload = {}
+                if method == "POST":
+                    body = self._read_body()
+                    if body is None:
+                        status = 413
+                        return True
+                    try:
+                        payload = json.loads(body or b"{}")
+                    except ValueError:
+                        raise _V1Error(400, "validation_error", "bad JSON")
+                    if not isinstance(payload, dict):
+                        raise _V1Error(400, "validation_error",
+                                       "JSON object required")
+                status, data = self._v1_dispatch(method, path, query,
+                                                 payload, ident)
+                self._json(status, {"data": data, "request_id": request_id},
+                           {"X-Request-Id": request_id})
+            except _V1Error as exc:
+                status = exc.status
+                self._json(status, {"error": {"code": exc.code,
+                                              "message": str(exc)},
+                                    "request_id": request_id},
+                           {"X-Request-Id": request_id})
+            except PermissionError as exc:
+                status = 403
+                self._json(status, {"error": {"code": "forbidden",
+                                              "message": str(exc)},
+                                    "request_id": request_id},
+                           {"X-Request-Id": request_id})
+            except ValueError as exc:
+                status = 400
+                self._json(status, {"error": {"code": "validation_error",
+                                              "message": str(exc)},
+                                    "request_id": request_id},
+                           {"X-Request-Id": request_id})
+            except Exception as exc:  # never leak internals
+                status = 500
+                _slog("api_v1_error", path=path, error=type(exc).__name__)
+                self._json(status, {"error": {"code": "internal_error",
+                                              "message": "internal error"},
+                                    "request_id": request_id},
+                           {"X-Request-Id": request_id})
+            finally:
+                if path != "/api/v1/health":
+                    try:
+                        auth.record_api_usage(
+                            ident or {"tenant": "default",
+                                      "username": "anonymous"},
+                            path, status, (time.time() - started) * 1000)
+                    except Exception:
+                        pass
+            return True
+
+
+        def _paddle_webhook(self):
+            """Public Paddle webhook: signature-verified, idempotent.
+            This is the ONLY path that activates a paid subscription."""
+            if not paddle_config()["webhook_ready"]:
+                return self._json(503, {
+                    "error": "Paddle webhook secret is not configured",
+                    "code": "billing_not_configured",
+                    "missing": ["PADDLE_WEBHOOK_SECRET"]})
+            body = self._read_body()
+            if body is None:
+                return
+            try:
+                result = process_paddle_webhook(
+                    auth, body, self.headers.get("Paddle-Signature") or "")
+            except PermissionError as exc:
+                guard._log("billing_webhook_rejected", "paddle",
+                           {"summary": f"Rejected Paddle webhook: {exc}"})
+                return self._json(401, {"error": str(exc),
+                                        "code": "unauthorized"})
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc),
+                                        "code": "validation_error"})
+            guard._log("billing_webhook", "paddle",
+                       {"summary": f"Paddle {result['event_type']} "
+                                   f"{'duplicate, ignored' if result['duplicate'] else 'applied'}; "
+                                   f"plan now {result['plan']}"})
+            return self._json(200, {"ok": True, **result})
+
+        def _billing_checkout_page(self):
+            """Default-payment-link page: hosts Paddle.js and opens the
+            transaction Paddle appended as ?_ptxn=... ."""
+            cfg = paddle_config()
+            if not cfg["client_token"]:
+                return self._send(
+                    503,
+                    "<!doctype html><title>Checkout not configured</title>"
+                    "<p>Paddle checkout is not configured on this "
+                    "deployment (PADDLE_CLIENT_TOKEN missing). No payment "
+                    "can be taken here.</p>",
+                    "text/html; charset=utf-8")
+            query = {k: v[0] for k, v in
+                     parse_qs(urlparse(self.path).query).items()}
+            txn = re.sub(r"[^A-Za-z0-9_\-]", "", query.get("_ptxn", ""))[:80]
+            env_js = ('Paddle.Environment.set("sandbox");'
+                      if cfg["environment"] == "sandbox" else "")
+            html = f"""<!doctype html><html><head><meta charset="utf-8">
+<title>AgentShield checkout</title>
+<script src="https://cdn.paddle.com/paddle/v2/paddle.js"></script></head>
+<body><p>Opening secure Paddle checkout…</p><script>
+{env_js}
+Paddle.Initialize({{token: {json.dumps(cfg["client_token"])}}});
+const txn = {json.dumps(txn)};
+if (txn) {{ Paddle.Checkout.open({{transactionId: txn}}); }}
+else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the AgentShield console Pricing page.</p>"; }}
+</script></body></html>"""
+            csp = ("default-src 'self'; script-src 'self' 'unsafe-inline' "
+                   "https://cdn.paddle.com; frame-src https://*.paddle.com; "
+                   "connect-src https://*.paddle.com; img-src 'self' data: "
+                   "https://*.paddle.com; style-src 'self' 'unsafe-inline'")
+            return self._send(200, html, "text/html; charset=utf-8",
+                              {"Content-Security-Policy": csp})
+
         def do_GET(self):
-            path = urlparse(self.path).path
+            if self._v1_handle("GET"):
+                return
+            if urlparse(self.path).path == "/billing/checkout":
+                return self._billing_checkout_page()
+            parsed = urlparse(self.path)
+            path = parsed.path
+            query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             user = self._user()
             if path == "/health":
                 return self._json(200, {"ok": True, "version": VERSION})
@@ -2382,10 +5093,15 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
             if path == "/api/plans":
                 if not user:
                     return self._json(401, {"error": "login required"})
-                return self._json(200, {"plans": PLANS,
-                                        "current_plan": auth.plan,
-                                        "user": user or "",
-                                        "checkout_connected": False})
+                ident = self._identity() or {}
+                return self._json(200, {
+                    "plans": PLANS, "current_plan": auth.plan,
+                    "user": user or "",
+                    "checkout_connected": paddle_config()["checkout_ready"],
+                    "billing": paddle_public_status(
+                        auth, ident.get("tenant", "default"),
+                        agents_used=len(guard.policy.list_agents(
+                            ident.get("tenant", "default"))))})
             if path in ("/", "/index.html"):
                 if not user:
                     return self._redirect("/login")
@@ -2394,33 +5110,121 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
             if path == "/api/audit-export.csv":
                 if not user:
                     return self._json(401, {"error": "login required"})
-                rows = ["time,agent,event,outcome,summary,hash"]
-                for e in _dashboard_data(guard)["events"]:
-                    vals = [e["time"], e["agent"], e["event"], e["outcome"],
-                            e["summary"].replace('"', '""'), e["hash"]]
-                    rows.append(",".join(f'"{v}"' for v in vals))
-                return self._send(200, "\n".join(rows),
-                                  "text/csv; charset=utf-8",
-                                  {"Content-Disposition": "attachment; filename=agentshield-audit.csv"})
+                try:
+                    data, ctype, name = export_events(
+                        guard, (self._identity() or {}).get("tenant"),
+                        query.get("outcome", ""), query.get("q", ""),
+                        query.get("from", ""), query.get("to", ""), "csv")
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                return self._send(200, data, ctype,
+                                  {"Content-Disposition":
+                                   f"attachment; filename={name}"})
             if path.startswith("/api/"):
                 if not user:
                     return self._json(401, {"error": "login required"})
+                if path in ("/api/events", "/api/events/verify",
+                            "/api/events/detail",
+                            "/api/events/export.csv",
+                            "/api/events/export.json"):
+                    ident = self._identity() or {}
+                    tenant = ident.get("tenant")
+                    try:
+                        if path == "/api/events/verify":
+                            return self._json(200, _audit_status(guard))
+                        if path == "/api/events/detail":
+                            found = event_detail(guard, tenant,
+                                                 query.get("id", ""))
+                            if not found:
+                                return self._json(404, {"error": "event not found"})
+                            return self._json(200, found)
+                        if path.startswith("/api/events/export."):
+                            data, ctype, name = export_events(
+                                guard, tenant, query.get("outcome", ""),
+                                query.get("q", ""), query.get("from", ""),
+                                query.get("to", ""),
+                                path.rsplit(".", 1)[1])
+                            return self._send(
+                                200, data, ctype,
+                                {"Content-Disposition":
+                                 f"attachment; filename={name}"})
+                        return self._json(200, query_events(
+                            guard, tenant, query.get("outcome", ""),
+                            query.get("q", ""), query.get("from", ""),
+                            query.get("to", ""),
+                            int(query.get("page") or 1),
+                            int(query.get("per_page") or 25)))
+                    except ValueError as exc:
+                        return self._json(400, {"error": str(exc)})
+                if path == "/api/agents":
+                    ident=self._identity() or {}
+                    data=_dashboard_data(guard, ident.get("tenant"))
+                    return self._json(200, {"agents": data["agents"],
+                                            "registered": data["registered_agents"]})
+                if path == "/api/alerts":
+                    ident=self._identity() or {}
+                    try:
+                        rows=build_alerts(guard, ident.get("tenant"),
+                                          query.get("severity",""),
+                                          query.get("status",""),
+                                          query.get("q",""))
+                    except ValueError as exc:
+                        return self._json(400, {"error": str(exc)})
+                    return self._json(200, {"alerts": rows[:200], "total": len(rows)})
+                if path == "/api/policies":
+                    data=_dashboard_data(guard, (self._identity() or {}).get("tenant"))
+                    return self._json(200, {"policies": data["policies"],
+                        "custom_roles": data["custom_roles"],
+                        "policy_version": data["policy_version"],
+                        "policy_versions": data["policy_versions"],
+                        "action_risk": data["action_risk"]})
+                if path == "/api/approvals":
+                    ident=self._identity() or {}
+                    return self._json(200, {"pending": [a for a in guard.approvals.pending()
+                        if a.get("tenant", "default") == ident.get("tenant", "default")],
+                        "history": guard.approvals.history(ident.get("tenant"))[:50]})
                 if path == "/api/dashboard":
-                    data = _dashboard_data(guard)
-                    data["user"] = user
-                    data["plan"] = auth.plan
+                    ident=self._identity() or {}
+                    data = _dashboard_data(guard, ident.get("tenant"))
+                    data["user"] = user; data["role"]=ident.get("role"); data["tenant"]=ident.get("tenant")
+                    data["plan"] = auth.plan; data["plan_status"]=auth.plan_status()
                     return self._json(200, data)
+                if path in ("/api/report.json","/api/report.html"):
+                    ident=self._identity() or {}
+                    report=security_report(guard, ident.get("tenant"))
+                    if path.endswith(".html"):
+                        return self._send(200,report_html(report),"text/html; charset=utf-8",
+                            {"Content-Disposition":"attachment; filename=agentshield-report.html"})
+                    return self._json(200,report,{"Content-Disposition":"attachment; filename=agentshield-report.json"})
+                if path == "/api/users":
+                    if not self._require_role("admin"): return
+                    return self._json(200,{"users":auth.users_public()})
                 if path == "/api/security-audit":
                     return self._json(200, security_audit(guard, auth, host))
                 if path == "/api/backup/info":
                     base, fmap = self._backup_map()
-                    return self._json(200, backup_info(base, fmap))
+                    info = backup_info(base, fmap)
+                    info["schedule"] = guard.policy.backup_schedule()
+                    info["history"] = guard.policy.backup_history()[:20]
+                    return self._json(200, info)
+                if path == "/api/billing":
+                    ident = self._identity() or {}
+                    return self._json(200, paddle_public_status(
+                        auth, ident.get("tenant", "default"),
+                        agents_used=len(guard.policy.list_agents(
+                            ident.get("tenant", "default")))))
                 if path == "/api/me":
-                    return self._json(200, {"user": user,
-                                            "plan": auth.plan})
+                    ident=self._identity() or {}
+                    return self._json(200, {"user": user,"role":ident.get("role"),
+                        "tenant":ident.get("tenant"),"plan": auth.plan,
+                        "plan_status":auth.plan_status()})
             return self._json(404, {"error": "not found"})
 
         def do_POST(self):
+            if urlparse(self.path).path == "/webhooks/paddle":
+                return self._paddle_webhook()
+            if self._v1_handle("POST"):
+                return
             path = urlparse(self.path).path
             ip = self.client_address[0] if self.client_address else "?"
             if path == "/logout":
@@ -2455,15 +5259,29 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
                             str(exc), setup=True),
                             "text/html; charset=utf-8")
                     guard._log("admin_password_created", auth.username, {})
-                elif not auth.verify(username, password):
+                elif not auth.verify_user(username, password):
                     limiter.record_failure(ip)
-                    guard._log("login_failed", username[:60], {"ip": ip})
+                    known = next((u for u in auth._users()
+                                  if u.get("username") == username), {})
+                    fail_tenant = known.get("tenant", "default")
+                    guard._log("login_failed", username[:60],
+                               {"ip": ip, "tenant": fail_tenant})
+                    recent_fails = len(limiter._recent(ip, time.time()))
+                    if recent_fails == FAILED_LOGIN_ALERT_THRESHOLD:
+                        guard._log("login_attack_alert", username[:60], {
+                            "ip": ip, "tenant": fail_tenant,
+                            "summary": (f"Repeated failed logins: "
+                                        f"{recent_fails} attempts from {ip} "
+                                        f"in 5 minutes for account "
+                                        f"{username[:60]}")})
                     return self._send(401, _login_html(
                         "Wrong username or password."),
                         "text/html; charset=utf-8")
                 limiter.reset(ip)
-                token = sessions.create(auth.username)
-                guard._log("login", auth.username, {})
+                ident=auth.verify_user(username,password) or {"username":auth.username,"role":"admin","tenant":"default"}
+                token = sessions.create(ident["username"],ident["role"],ident["tenant"])
+                guard._log("login", ident["username"], {"tenant":ident["tenant"],"role":ident["role"]})
+                _slog("login",user=ident["username"],tenant=ident["tenant"])
                 return self._redirect(
                     "/", {"Set-Cookie": self._cookie(token, sessions.ttl)})
             if path.startswith("/api/"):
@@ -2480,9 +5298,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
                 if path in ("/api/backup/create", "/api/backup/verify",
                             "/api/backup/restore"):
                     # login-only: API keys are already scope-blocked above
-                    if not self._user():
-                        return self._json(403, {"error": "backup requires "
-                                                "console login"})
+                    if not self._require_role("admin"): return
                     base, fmap = self._backup_map()
                     user = self._user()
                     if path == "/api/backup/create":
@@ -2503,6 +5319,9 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
                             return self._json(400, {"error": str(exc)})
                         stamp = time.strftime("%Y%m%d-%H%M%S")
                         ext = "asbak" if password else "zip"
+                        guard.policy.record_backup_history(
+                            {"kind": "manual", "ok": True, "encrypted": bool(password),
+                             "entries": manifest["audit"]["entries"], "actor": user})
                         guard._log("backup_created", user,
                                    {"summary": f"Backup created "
                                                f"({'encrypted' if password else 'plain zip'}, "
@@ -2550,23 +5369,173 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
                 if not isinstance(payload, dict):
                     return self._json(400, {"error": "JSON object required"})
                 actor = str(payload.get("actor") or "agent")[:60]
+                # SECURITY: role/tenant come ONLY from the authenticated
+                # identity (session or API key). Any role/tenant fields in
+                # the request body are ignored — trusting them would let a
+                # support key spoof itself as admin.
+                ident = self._identity()
+                if not ident:
+                    return self._json(401, {"error": "login or API key required"})
+                tenant = ident.get("tenant","default")
+                if path in ("/api/billing/checkout", "/api/billing/portal"):
+                    if not self._require_role("admin"): return
+                    try:
+                        if path.endswith("checkout"):
+                            out = create_paddle_checkout(
+                                str(payload.get("plan") or ""), tenant,
+                                ident.get("username", ""))
+                            guard._log("billing_checkout_created",
+                                       ident.get("username", "admin"),
+                                       {"tenant": tenant, "summary":
+                                        f"Paddle checkout created for "
+                                        f"{out['plan']} ({out['environment']})"})
+                            return self._json(201, out)
+                        sub = (auth.billing_state().get("subscription") or {})
+                        return self._json(201, create_paddle_portal_session(
+                            sub.get("customer_id"), sub.get("id")))
+                    except BillingNotConfigured as exc:
+                        return self._json(503, {
+                            "error": str(exc),
+                            "code": "billing_not_configured",
+                            "missing": exc.missing})
+                    except (BillingError, ValueError) as exc:
+                        return self._json(502, {"error": str(exc),
+                                                "code": "billing_error"})
+                if path in ("/api/scan","/api/scan-output","/api/action","/api/tool-call"):
+                    if ident.get("role")=="viewer":
+                        return self._json(403,{"error":"viewer role is read-only"})
+                    usage=auth.record_usage(1)
+                    if not usage["ok"]:
+                        return self._json(429,{"error":"monthly plan check limit reached","usage":usage})
+                if path in ("/api/approvals/decide","/api/agents/pause","/api/policy/phrase",
+                            "/api/agents/register","/api/agents/update",
+                            "/api/alerts/update","/api/policies/test"):
+                    if not self._require_role("operator","admin"): return
+                if path in ("/api/policies/role","/api/policies/rollback",
+                            "/api/backup/schedule"):
+                    if not self._require_role("admin"): return
+                if path == "/api/users":
+                    if not self._require_role("admin"): return
+                    try:
+                        created=auth.create_user(str(payload.get("username","")),
+                            str(payload.get("password","")),str(payload.get("role","viewer")),
+                            str(payload.get("tenant",tenant)),
+                            allowed_roles=tuple(guard.policy.all_role_actions()))
+                    except ValueError as exc:
+                        return self._json(400,{"error":str(exc)})
+                    guard._log("user_created",ident.get("username","admin"),
+                               {"summary":f"User {created['username']} ({created['role']}, tenant {created['tenant']}) created","tenant":tenant})
+                    return self._json(201,created)
+                if path == "/api/agents/register":
+                    limit_error = self._agent_limit_error(
+                        tenant, payload.get("name"), bool(payload.get("update")))
+                    if limit_error:
+                        return self._json(429, {"error": limit_error})
+                    try:
+                        rec=guard.policy.register_agent(
+                            str(payload.get("name","")), tenant,
+                            str(payload.get("role","support")),
+                            payload.get("permissions") or [],
+                            str(payload.get("description","")),
+                            actor=ident.get("username","admin"),
+                            update=bool(payload.get("update")))
+                    except ValueError as exc:
+                        return self._json(400,{"error":str(exc)})
+                    guard._log("policy_changed", ident.get("username","admin"),
+                        {"summary":f"Agent registered: {rec['id']} role {rec['role']}","tenant":tenant})
+                    return self._json(201, rec)
+                if path == "/api/agents/update":
+                    try:
+                        rec=guard.policy.update_agent(
+                            str(payload.get("name","")), tenant,
+                            status=payload.get("status"), role=payload.get("role"),
+                            permissions=payload.get("permissions"),
+                            description=payload.get("description"),
+                            actor=ident.get("username","admin"))
+                    except ValueError as exc:
+                        return self._json(400,{"error":str(exc)})
+                    guard._log("policy_changed", ident.get("username","admin"),
+                        {"summary":f"Agent updated: {rec['id']} status {rec['status']}","tenant":tenant})
+                    return self._json(200, rec)
+                if path == "/api/alerts/update":
+                    try:
+                        rec=guard.policy.set_alert_state(
+                            str(payload.get("id","")), str(payload.get("status","")),
+                            actor=ident.get("username","admin"),
+                            note=str(payload.get("note","")))
+                    except ValueError as exc:
+                        return self._json(400,{"error":str(exc)})
+                    guard._log("alert_updated", ident.get("username","admin"),
+                        {"summary":f"Alert {rec['id']} -> {rec['status']}","tenant":tenant})
+                    return self._json(200, rec)
+                if path == "/api/policies/role":
+                    try:
+                        if payload.get("delete"):
+                            rec=guard.policy.delete_custom_role(
+                                str(payload.get("name","")), actor=ident.get("username","admin"))
+                        else:
+                            rec=guard.policy.create_custom_role(
+                                str(payload.get("name","")), payload.get("actions") or [],
+                                actor=ident.get("username","admin"),
+                                description=str(payload.get("description","")))
+                    except ValueError as exc:
+                        return self._json(400,{"error":str(exc)})
+                    guard._log("policy_changed", ident.get("username","admin"),
+                        {"summary":f"Custom role updated: {payload.get('name','')}","tenant":tenant})
+                    return self._json(201, rec)
+                if path == "/api/policies/rollback":
+                    try:
+                        rec=guard.policy.rollback_policy(
+                            int(payload.get("version") or 0),
+                            actor=ident.get("username","admin"))
+                    except (ValueError, TypeError) as exc:
+                        return self._json(400,{"error":str(exc)})
+                    guard._log("policy_changed", ident.get("username","admin"),
+                        {"summary":f"Policy rolled back to version {rec['rolled_back_to']}","tenant":tenant})
+                    return self._json(200, rec)
+                if path == "/api/policies/test":
+                    try:
+                        amount=float(payload.get("amount") or 0)
+                    except (TypeError, ValueError):
+                        return self._json(400,{"error":"amount must be a number"})
+                    gate=check_action(str(payload.get("role","")), str(payload.get("action","")),
+                                      amount=amount,
+                                      role_actions_map=guard.policy.all_role_actions())
+                    return self._json(200, {**asdict(gate), "dry_run": True})
+                if path == "/api/backup/schedule":
+                    try:
+                        sched=guard.policy.set_backup_schedule(
+                            bool(payload.get("enabled")),
+                            int(payload.get("interval_hours") or 24),
+                            actor=ident.get("username","admin"))
+                    except (ValueError, TypeError) as exc:
+                        return self._json(400,{"error":str(exc)})
+                    guard._log("policy_changed", ident.get("username","admin"),
+                        {"summary":f"Backup schedule {'enabled every '+str(sched['interval_hours'])+'h' if sched['enabled'] else 'disabled'}","tenant":tenant})
+                    return self._json(200, sched)
                 if path in ("/api/scan", "/api/scan-output"):
                     text = payload.get("text", "")
                     if not isinstance(text, str):
                         return self._json(400, {"error": "text must be a string"})
                     fn = guard.inspect_output if path.endswith("output") else guard.inspect_input
-                    return self._json(200, fn(text, actor).to_dict())
+                    return self._json(200, fn(text, actor, tenant).to_dict())
                 if path == "/api/tool-call":
                     return self._json(200, check_tool_call(
                         str(payload.get("tool", "")), payload.get("arguments"),
-                        str(payload.get("role", "support"))))
+                        str(ident.get("role", "viewer"))))
                 if path == "/api/approvals/decide":
-                    item = guard.approvals.decide(
-                        str(payload.get("id", "")),
-                        str(payload.get("decision", "")),
-                        payload.get("edited_payload"))
+                    try:
+                        item = guard.approvals.decide(
+                            str(payload.get("id", "")),
+                            str(payload.get("decision", "")),
+                            payload.get("edited_payload"),
+                            decider=ident.get("username",""))
+                    except PermissionError as exc:
+                        return self._json(403, {"error": str(exc)})
+                    except ValueError as exc:
+                        return self._json(400, {"error": str(exc)})
                     if not item:
-                        return self._json(404, {"error": "pending approval not found"})
+                        return self._json(404, {"error": "pending approval not found (expired?)"})
                     guard._log("approval_decided", self._user() or "admin",
                                {"summary": f"Approval {item['id']} {item['status']} for {item['action']}"})
                     return self._json(200, item)
@@ -2574,15 +5543,16 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
                     data = guard.policy.set_paused(
                         str(payload.get("agent") or "")[:60] or None,
                         bool(payload.get("paused", True)),
-                        bool(payload.get("all_agents")))
+                        bool(payload.get("all_agents")),
+                        actor=ident.get("username","admin"))
                     guard._log("agent_pause_changed", self._user() or "admin",
                                {"summary": f"Kill switch updated: {data}"})
                     return self._json(200, data)
                 if path == "/api/policy/phrase":
                     if payload.get("kind") == "allow":
-                        out = guard.policy.add_allow_phrase(str(payload.get("phrase", "")))
+                        out = guard.policy.add_allow_phrase(str(payload.get("phrase", "")), actor=ident.get("username","admin"))
                     else:
-                        out = guard.policy.add_block_phrase(str(payload.get("phrase", "")))
+                        out = guard.policy.add_block_phrase(str(payload.get("phrase", "")), actor=ident.get("username","admin"))
                     guard._log("policy_changed", self._user() or "admin",
                                {"summary": "Custom policy phrase updated"})
                     return self._json(200, {"phrases": out})
@@ -2592,13 +5562,21 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1"):
                         cost = float(payload.get("cost") or 0)
                     except (TypeError, ValueError):
                         return self._json(400, {"error": "amount/cost must be numbers"})
+                    # SECURITY: payload["role"] and
+                    # payload["approved_by_human"] are ignored on purpose.
+                    # Role = authenticated identity; approval = a consumed
+                    # approval-queue id only.
+                    approval_id = payload.get("approval_id")
+                    if approval_id is not None and not isinstance(approval_id, str):
+                        return self._json(400, {"error": "approval_id must be a string"})
                     out = guard.authorize(
-                        str(payload.get("role", "viewer")),
+                        str(ident.get("role", "viewer")),
                         str(payload.get("action", "")),
                         payload.get("payload") or {},
-                        bool(payload.get("approved_by_human")),
-                        amount, cost=cost, actor=actor,
-                        approval_id=payload.get("approval_id"))
+                        amount=amount, cost=cost, actor=actor,
+                        approval_id=approval_id, tenant=tenant,
+                        requested_by=ident.get("username",""))
+                    out["effective_role"] = ident.get("role")
                     return self._json(200, out)
             return self._json(404, {"error": "not found"})
 
@@ -2632,7 +5610,6 @@ def main(argv=None) -> int:
     p = sub.add_parser("redact"); p.add_argument("text")
     p = sub.add_parser("check-action")
     p.add_argument("--role", required=True); p.add_argument("--action", required=True)
-    p.add_argument("--approved", action="store_true")
     p.add_argument("--amount", type=float, default=0.0)
     p = sub.add_parser("verify-webhook")
     p.add_argument("--secret", required=True); p.add_argument("--body", required=True)
@@ -2643,13 +5620,36 @@ def main(argv=None) -> int:
     p = sub.add_parser("serve"); p.add_argument("--port", type=int, default=8765)
     p = sub.add_parser("set-password")
     p.add_argument("--username", default="admin")
-    p = sub.add_parser("set-plan"); p.add_argument("plan", choices=PLAN_IDS)
+    p = sub.add_parser("set-plan"); p.add_argument("plan", choices=PLAN_IDS); p.add_argument("--days",type=int,default=30)
+    p = sub.add_parser("user"); p.add_argument("op",choices=["add","list","disable","enable"])
+    p.add_argument("--username",default=""); p.add_argument("--role",default="viewer",choices=CONSOLE_ROLES); p.add_argument("--tenant",default="default")
+    p = sub.add_parser("reset-token"); p.add_argument("--username",required=True)
+    p = sub.add_parser("reset-password"); p.add_argument("--username",required=True); p.add_argument("--token",required=True)
+    p = sub.add_parser("retention"); p.add_argument("--days",type=int,default=365)
+    p = sub.add_parser("delete-tenant"); p.add_argument("tenant")
+    p = sub.add_parser("report"); p.add_argument("--tenant",default=""); p.add_argument("--html",action="store_true")
     sub.add_parser("audit")
-    p = sub.add_parser("api-key"); p.add_argument("op", choices=["create", "list", "revoke"])
+    p = sub.add_parser("api-key"); p.add_argument("op", choices=["create", "list", "revoke", "rotate"])
     p.add_argument("--name", default="n8n"); p.add_argument("--id", default="")
+    p.add_argument("--tenant", default="default"); p.add_argument("--role", default="support")
+    p.add_argument("--scopes", default=""); p.add_argument("--agent", default="")
+    p.add_argument("--expires-days", type=int, default=None)
     p = sub.add_parser("pause"); p.add_argument("agent", nargs="?", default="")
     p.add_argument("--all", action="store_true"); p.add_argument("--resume", action="store_true")
     sub.add_parser("approvals")
+    p = sub.add_parser("agent"); p.add_argument("op",choices=["register","list","enable","disable","pause","resume"])
+    p.add_argument("--name",default=""); p.add_argument("--tenant",default="default")
+    p.add_argument("--role",default="support"); p.add_argument("--permissions",default="")
+    p.add_argument("--description",default="")
+    p = sub.add_parser("role"); p.add_argument("op",choices=["create","list","delete"])
+    p.add_argument("--name",default=""); p.add_argument("--actions",default="")
+    p = sub.add_parser("policy"); p.add_argument("op",choices=["versions","rollback","test"])
+    p.add_argument("--version",type=int,default=0); p.add_argument("--role",default="")
+    p.add_argument("--action",default="")
+    p = sub.add_parser("alerts"); p.add_argument("--severity",default=""); p.add_argument("--status",default="")
+    p = sub.add_parser("backup-schedule"); p.add_argument("--enable",action="store_true")
+    p.add_argument("--disable",action="store_true"); p.add_argument("--interval-hours",type=int,default=24)
+    sub.add_parser("backup-history")
     p = sub.add_parser("block-phrase"); p.add_argument("phrase")
     p = sub.add_parser("backup")
     p.add_argument("--out", default="")
@@ -2673,7 +5673,8 @@ def main(argv=None) -> int:
     if args.cmd == "redact":
         print(redact(args.text)); return 0
     if args.cmd == "check-action":
-        d = check_action(args.role, args.action, args.approved, args.amount)
+        d = check_action(args.role, args.action, amount=args.amount,
+                         role_actions_map=PolicyStore().all_role_actions())
         print(f"{d.decision.upper()}: {d.reason} (risk={d.risk})")
         return 0 if d.decision == "allow" else 2
     if args.cmd == "sign-webhook":
@@ -2699,9 +5700,40 @@ def main(argv=None) -> int:
         print("Admin password saved (PBKDF2 hash in guard_auth.json).")
         return 0
     if args.cmd == "set-plan":
-        AuthStore().set_plan(args.plan)
-        print(f"Plan set to {args.plan}.")
+        AuthStore().set_plan(args.plan, days=args.days if args.plan!="free" else None)
+        print(f"Plan set to {args.plan}" + (f" for {args.days} days." if args.plan!="free" else "."))
         return 0
+    if args.cmd == "user":
+        import getpass; auth=AuthStore()
+        try:
+            if args.op=="add":
+                pw=getpass.getpass("New user password (min 10 chars): ")
+                if pw!=getpass.getpass("Confirm password: "): print("Passwords do not match."); return 2
+                print(json.dumps(auth.create_user(args.username,pw,args.role,args.tenant,allowed_roles=tuple(PolicyStore().all_role_actions())),indent=2))
+            elif args.op=="list": print(json.dumps(auth.users_public(),indent=2))
+            else: print("Done." if auth.set_user_disabled(args.username,args.op=="disable") else "User not found.")
+        except ValueError as exc: print(exc); return 2
+        return 0
+    if args.cmd == "reset-token":
+        token=AuthStore().create_reset_token(args.username)
+        if not token: print("User not found or disabled."); return 2
+        print(token); print("One-time token, expires in 1 hour. Give it to the user privately.")
+        return 0
+    if args.cmd == "reset-password":
+        import getpass; pw=getpass.getpass("New password (min 10 chars): ")
+        try: ok=AuthStore().reset_password_with_token(args.username,args.token,pw)
+        except ValueError as exc: print(exc); return 2
+        print("Password reset." if ok else "Invalid or expired token."); return 0 if ok else 2
+    if args.cmd == "retention":
+        print(json.dumps(apply_retention(HERE/"audit.log.jsonl",args.days),indent=2)); return 0
+    if args.cmd == "delete-tenant":
+        if input(f"Delete all audit data for tenant '{args.tenant}'? Type DELETE: ").strip()!="DELETE":
+            print("Cancelled."); return 2
+        print(json.dumps(delete_tenant_data(HERE/"audit.log.jsonl",args.tenant),indent=2)); return 0
+    if args.cmd == "report":
+        guard=AgentGuard(audit_path=HERE/"audit.log.jsonl",idempotency_path=HERE/"idempotency.json")
+        report=security_report(guard,args.tenant or None)
+        print(report_html(report) if args.html else json.dumps(report,indent=2)); return 0
     if args.cmd == "audit":
         guard = AgentGuard(audit_path=HERE / "audit.log.jsonl",
                            idempotency_path=HERE / "idempotency.json")
@@ -2715,20 +5747,80 @@ def main(argv=None) -> int:
         return 0 if report["failed"] == 0 else 2
     if args.cmd == "api-key":
         auth = AuthStore()
-        if args.op == "create":
-            print(auth.create_api_key(args.name))
-            print("Save this key now — only its hash is stored. Use header X-API-Key.")
-        elif args.op == "list":
-            print(json.dumps(auth.api_keys_public(), indent=2))
-        else:
-            print("Revoked." if auth.revoke_api_key(args.id) else "Key id not found.")
-            return 0 if auth.api_keys_public() is not None else 2
+        try:
+            if args.op == "create":
+                scopes = [x.strip() for x in args.scopes.split(",") if x.strip()] or None
+                print(auth.create_api_key(args.name, args.tenant, args.role,
+                      expires_days=args.expires_days, scopes=scopes,
+                      agent=args.agent or None))
+                print("Save this key now — only its hash is stored. "
+                      "Use Authorization: Bearer <key> or X-API-Key.")
+            elif args.op == "list":
+                print(json.dumps(auth.api_keys_public(), indent=2))
+            elif args.op == "rotate":
+                raw, public = auth.rotate_api_key(
+                    args.id, expires_days=args.expires_days)
+                print(raw); print(json.dumps(public, indent=2))
+                print("Old key revoked. Save the new key now.")
+            else:
+                ok = auth.revoke_api_key(args.id)
+                print("Revoked." if ok else "Key id not found.")
+                return 0 if ok else 2
+        except ValueError as exc:
+            print(exc); return 2
         return 0
     if args.cmd == "pause":
         data = PolicyStore().set_paused(args.agent or None, not args.resume, args.all)
         print(json.dumps(data, indent=2)); return 0
     if args.cmd == "approvals":
         print(json.dumps(ApprovalStore().pending(), indent=2, default=str)); return 0
+    if args.cmd == "agent":
+        store=PolicyStore()
+        try:
+            if args.op=="register":
+                perms=[x.strip() for x in args.permissions.split(",") if x.strip()]
+                print(json.dumps(store.register_agent(args.name,args.tenant,args.role,perms,args.description,actor="cli",update=True),indent=2))
+            elif args.op=="list": print(json.dumps(store.list_agents(args.tenant if args.tenant!="default" else None),indent=2))
+            else:
+                status={"enable":"enabled","resume":"enabled","disable":"disabled","pause":"paused"}[args.op]
+                print(json.dumps(store.update_agent(args.name,args.tenant,status=status,actor="cli"),indent=2))
+        except ValueError as exc: print(exc); return 2
+        return 0
+    if args.cmd == "role":
+        store=PolicyStore()
+        try:
+            if args.op=="create":
+                acts=[x.strip() for x in args.actions.split(",") if x.strip()]
+                print(json.dumps(store.create_custom_role(args.name,acts,actor="cli"),indent=2))
+            elif args.op=="delete": print(json.dumps(store.delete_custom_role(args.name,actor="cli"),indent=2))
+            else: print(json.dumps({k:sorted(v) for k,v in store.all_role_actions().items()},indent=2))
+        except ValueError as exc: print(exc); return 2
+        return 0
+    if args.cmd == "policy":
+        store=PolicyStore()
+        try:
+            if args.op=="versions": print(json.dumps(store.policy_versions(),indent=2))
+            elif args.op=="rollback": print(json.dumps(store.rollback_policy(args.version,actor="cli"),indent=2))
+            else:
+                d=check_action(args.role,args.action,role_actions_map=store.all_role_actions())
+                print(f"{d.decision.upper()}: {d.reason} (risk={d.risk}, dry-run)")
+        except ValueError as exc: print(exc); return 2
+        return 0
+    if args.cmd == "alerts":
+        guard=AgentGuard(audit_path=HERE/"audit.log.jsonl",idempotency_path=HERE/"idempotency.json")
+        try: print(json.dumps(build_alerts(guard,None,args.severity,args.status),indent=2,default=str))
+        except ValueError as exc: print(exc); return 2
+        return 0
+    if args.cmd == "backup-schedule":
+        store=PolicyStore()
+        try:
+            if args.enable or args.disable:
+                print(json.dumps(store.set_backup_schedule(args.enable,args.interval_hours,actor="cli"),indent=2))
+            else: print(json.dumps(store.backup_schedule(),indent=2))
+        except ValueError as exc: print(exc); return 2
+        return 0
+    if args.cmd == "backup-history":
+        print(json.dumps(PolicyStore().backup_history(),indent=2,default=str)); return 0
     if args.cmd == "block-phrase":
         print(PolicyStore().add_block_phrase(args.phrase)); return 0
 

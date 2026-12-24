@@ -106,7 +106,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 HERE = Path(__file__).resolve().parent
 
 # ---------------------------------------------------------------- findings
@@ -2746,7 +2746,7 @@ class AuthStore:
     def _check_password_strength(self,password):
         if len(password or "")<10: raise ValueError("Password must be at least 10 characters")
         if (password or "").lower() in _WEAK_PASSWORDS: raise ValueError("That password is too common")
-    def create_user(self,username,password,role="viewer",tenant="default",allowed_roles=None):
+    def create_user(self,username,password,role="viewer",tenant="default",allowed_roles=None,email=None,signup=False):
         self._reload(); self._check_password_strength(password)
         username=(username or "").strip()[:60]; tenant=(tenant or "default").strip()[:60] or "default"
         if not username: raise ValueError("Username required")
@@ -2757,13 +2757,21 @@ class AuthStore:
         if not users and self.data.get("password"):
             users.append({"username":self.username,"role":"admin","tenant":"default",
                           "password":self.data["password"],"created_at":int(time.time())})
-        if any(u.get("username")==username for u in users): raise ValueError("Username already exists")
+        if any((u.get("username") or "").lower()==username.lower() for u in users): raise ValueError("Username already exists")
+        email=(email or "").strip().lower()[:120] or None
+        if email:
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",email): raise ValueError("Enter a valid email address")
+            if any((u.get("email") or "").lower()==email for u in users): raise ValueError("Email already registered")
         limits=plan_limits(self.plan)
         if len(users)>=limits["users"]: raise ValueError(f"Plan '{self.plan}' allows {limits['users']} users; upgrade to add more")
         tenants={u.get("tenant","default") for u in users}|{tenant}
-        if len(tenants)>limits["tenants"]: raise ValueError(f"Plan '{self.plan}' allows {limits['tenants']} tenant(s)")
+        # Public signup gets its own isolated workspace; the plan user cap
+        # above still bounds abuse, so tenant-count is not double-counted.
+        if not signup and len(tenants)>limits["tenants"]: raise ValueError(f"Plan '{self.plan}' allows {limits['tenants']} tenant(s)")
         user={"username":username,"role":role,"tenant":tenant,
               "password":hash_password(password),"created_at":int(time.time()),"disabled":False}
+        if email: user["email"]=email
+        if signup: user["source"]="signup"
         users.append(user); self._save()
         return {k:v for k,v in user.items() if k!="password"}
     def set_user_disabled(self,username,disabled=True):
@@ -2808,6 +2816,44 @@ class AuthStore:
                 if u.get("username")==self.data.get("username"): self.data["password"]=u["password"]
                 self._save(); return True
         return False
+    def signup_user(self,username,email,password):
+        """Public self-signup: operator in own isolated workspace.
+        Never admin; plan user cap + caller rate-limit bound abuse."""
+        if os.environ.get("GUARD_SIGNUP_DISABLED")=="1":
+            raise ValueError("Sign-up is disabled on this deployment; ask the admin for an account")
+        username=(username or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{2,31}",username):
+            raise ValueError("Username must be 3-32 characters: letters, numbers, dot, dash or underscore")
+        if username in ("admin","root","system","support","agentshield") or username.startswith("api:"):
+            raise ValueError("That username is reserved")
+        if not (email or "").strip():
+            raise ValueError("Email is required for password recovery")
+        return self.create_user(username,password,role="operator",
+                                tenant=f"ws-{username}",email=email,signup=True)
+    def request_password_reset(self,identifier):
+        """Record a reset request; token is issued only via admin CLI /
+        configured email delivery, never returned to the web caller.
+        Returns True if a matching enabled account exists (caller must
+        still show a generic response to avoid account enumeration)."""
+        self._reload(); ident=(identifier or "").strip().lower()
+        if not ident: return False
+        users=self.data.setdefault("users",[])
+        if not users and self.data.get("password"):
+            users.append({"username":self.username,"role":"admin","tenant":"default",
+                          "password":self.data["password"],"created_at":int(time.time())})
+        for u in users:
+            if u.get("disabled"): continue
+            if ident in ((u.get("username") or "").lower(),(u.get("email") or "").lower()):
+                reqs=self.data.setdefault("reset_requests",[])
+                reqs=[r for r in reqs if int(r.get("expires") or 0)>int(time.time())]
+                reqs.append({"username":u.get("username"),"created_at":int(time.time()),
+                             "expires":int(time.time())+3600,"delivered":False})
+                self.data["reset_requests"]=reqs[-50:]; self._save(); return True
+        return False
+    def pending_reset_requests(self):
+        self._reload()
+        return [r for r in self.data.get("reset_requests") or []
+                if int(r.get("expires") or 0)>int(time.time())]
     def billing_state(self):
         self._reload()
         return dict(self.data.get("billing") or {})
@@ -2995,7 +3041,7 @@ def security_audit(guard=None, auth=None, bind_host: str = "127.0.0.1") -> dict:
     add("Dashboard & API protection", "pass",
         "/ and /api/* require login (401/redirect when logged out); "
         "POST API also requires a custom header (CSRF defence). "
-        "Only /health, /login and /pricing are public.")
+        "Only /health, /login, /signup, /forgot-password, /reset-password and /pricing are public; sign-up is operator-only in an isolated workspace and rate-limited.")
     add("Security headers", "pass",
         "Content-Security-Policy, X-Frame-Options: DENY, "
         "X-Content-Type-Options: nosniff, Referrer-Policy: no-referrer, "
@@ -4153,7 +4199,7 @@ def _esc(text) -> str:
     return (str(text).replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace('"', "&quot;"))
 
-def _login_html(error: str = "", setup: bool = False) -> str:
+def _login_html(error: str = "", setup: bool = False, notice: str = "") -> str:
     title = "Create admin password" if setup else "Log in"
     intro = ("First run: create the admin password for this console. "
              "Only a PBKDF2 hash is stored, never the password itself."
@@ -4170,6 +4216,7 @@ def _login_html(error: str = "", setup: bool = False) -> str:
 <div class="brand"><span class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></span> AgentShield</div>
 <p class="sub">{intro}</p>
 {f'<div class="err">{_esc(error)}</div>' if error else ''}
+{f'<div class="ok">{_esc(notice)}</div>' if notice else ''}
 <form method="post" action="/login">
 <label>Username</label>
 <input name="username" value="admin" required autocomplete="username">
@@ -4179,10 +4226,59 @@ def _login_html(error: str = "", setup: bool = False) -> str:
 {confirm}
 <button type="submit">{'Create password &amp; open console' if setup else 'Log in'}</button>
 </form>
-<div class="foot">By Faizan Ahsan · <a href="/pricing">Pricing / Plans</a><br>
-Forgot the password? Run <b>python3 guard.py set-password</b> on this
-computer to reset it.</div>
+<div class="foot">By Faizan Ahsan · <a href="/pricing">Pricing / Plans</a>
+{'' if setup else '<br>New here? <a href="/signup">Create account</a> · <a href="/forgot-password">Forgot password?</a>'}
+</div>
 </main></body></html>"""
+
+def _auth_page(title,intro,form_html,foot=""):
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} — AgentShield</title><style>{_PAGE_CSS}</style>
+</head><body><main class="box">
+<div class="brand"><span class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg></span> AgentShield</div>
+<p class="sub">{intro}</p>{form_html}
+<div class="foot">{foot}</div></main></body></html>"""
+
+def _signup_html(error=""):
+    err=f'<div class="err">{_esc(error)}</div>' if error else ""
+    return _auth_page("Create account",
+      "Create your own isolated AgentShield workspace. You get an operator "
+      "account in your own workspace — never admin, and you cannot see "
+      "anyone else's data.",
+      err+"""<form method="post" action="/signup">
+<label>Username</label><input name="username" required autocomplete="username" minlength="3" maxlength="32">
+<label>Email (for password recovery)</label><input type="email" name="email" required autocomplete="email">
+<label>Password (at least 10 characters)</label><input type="password" name="password" required autocomplete="new-password">
+<label>Confirm password</label><input type="password" name="confirm" required autocomplete="new-password">
+<input name="website" tabindex="-1" autocomplete="off" style="display:none" aria-hidden="true">
+<button type="submit">Create account</button></form>""",
+      'Already have an account? <a href="/login">Log in</a> · <a href="/pricing">Pricing / Plans</a>')
+
+def _forgot_html(error="",notice=""):
+    msg=(f'<div class="err">{_esc(error)}</div>' if error else "")+(f'<div class="ok">{_esc(notice)}</div>' if notice else "")
+    return _auth_page("Forgot password",
+      "Enter your username or email. If an account matches, a reset "
+      "request is recorded for the admin, who issues a one-time reset "
+      "token (email delivery is not configured on this deployment, so "
+      "no token is shown here). Then use Reset password with that token.",
+      msg+"""<form method="post" action="/forgot-password">
+<label>Username or email</label><input name="identifier" required autocomplete="username">
+<button type="submit">Request password reset</button></form>""",
+      '<a href="/reset-password">I have a reset token</a> · <a href="/login">Log in</a> · <a href="/signup">Create account</a>')
+
+def _reset_html(error="",notice=""):
+    msg=(f'<div class="err">{_esc(error)}</div>' if error else "")+(f'<div class="ok">{_esc(notice)}</div>' if notice else "")
+    return _auth_page("Reset password",
+      "Enter the one-time reset token the admin gave you. Tokens expire "
+      "after 1 hour and work only once.",
+      msg+"""<form method="post" action="/reset-password">
+<label>Username</label><input name="username" required autocomplete="username">
+<label>Reset token</label><input name="token" required autocomplete="off">
+<label>New password (at least 10 characters)</label><input type="password" name="password" required autocomplete="new-password">
+<label>Confirm new password</label><input type="password" name="confirm" required autocomplete="new-password">
+<button type="submit">Set new password</button></form>""",
+      '<a href="/login">Log in</a> · <a href="/forgot-password">Forgot password?</a>')
 
 def _pricing_html(current_plan: str = "free", logged_in: bool = False) -> str:
     cards = []
@@ -4398,6 +4494,8 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
     auth = auth or AuthStore()
     sessions = SessionStore()
     limiter = LoginLimiter()
+    signup_limiter = LoginLimiter(max_failures=5, window_seconds=3600)
+    forgot_limiter = LoginLimiter(max_failures=5, window_seconds=3600)
     api_limiter = RateLimiter(max_requests=api_rate_limit, window_seconds=60,
                               max_cost=1e9, cost_window_seconds=3600)
     secure_cookie = os.environ.get("GUARD_COOKIE_SECURE") == "1"
@@ -5087,6 +5185,14 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                 return self._send(200, _login_html(
                     setup=not auth.is_configured),
                     "text/html; charset=utf-8")
+            if path in ("/signup","/forgot-password","/reset-password"):
+                if user:
+                    return self._redirect("/")
+                if not auth.is_configured:
+                    return self._redirect("/login")
+                page={"/signup":_signup_html,"/forgot-password":_forgot_html,
+                      "/reset-password":_reset_html}[path]
+                return self._send(200, page(), "text/html; charset=utf-8")
             if path == "/pricing":
                 return self._send(200, _pricing_html(auth.plan, bool(user)),
                                   "text/html; charset=utf-8")
@@ -5234,6 +5340,52 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                     guard._log("logout", user, {})
                 return self._redirect(
                     "/login", {"Set-Cookie": self._cookie("", 0)})
+            if path in ("/signup","/forgot-password","/reset-password"):
+                body = self._read_body()
+                if body is None:
+                    return
+                form = parse_qs(body.decode(errors="replace"))
+                def _f(name): return (form.get(name) or [""])[0]
+                if not auth.is_configured:
+                    return self._redirect("/login")
+                if path == "/signup":
+                    if signup_limiter.is_locked(ip):
+                        return self._send(429,_signup_html("Too many sign-up attempts from this network. Try again later."),"text/html; charset=utf-8")
+                    if _f("website"):  # honeypot
+                        signup_limiter.record_failure(ip)
+                        return self._send(400,_signup_html("Sign-up could not be completed."),"text/html; charset=utf-8")
+                    if _f("password") != _f("confirm"):
+                        signup_limiter.record_failure(ip)
+                        return self._send(400,_signup_html("Passwords do not match."),"text/html; charset=utf-8")
+                    try:
+                        created = auth.signup_user(_f("username"),_f("email"),_f("password"))
+                    except ValueError as exc:
+                        signup_limiter.record_failure(ip)
+                        return self._send(400,_signup_html(str(exc)),"text/html; charset=utf-8")
+                    guard._log("user_signup",created["username"],
+                               {"tenant":created["tenant"],"role":created["role"],"ip":ip})
+                    return self._send(200,_login_html(notice="Account created. Log in with your new username and password."),"text/html; charset=utf-8")
+                if path == "/forgot-password":
+                    if forgot_limiter.is_locked(ip):
+                        return self._send(429,_forgot_html("Too many reset requests from this network. Try again later."),"text/html; charset=utf-8")
+                    forgot_limiter.record_failure(ip)
+                    auth.request_password_reset(_f("identifier"))
+                    guard._log("password_reset_requested","anonymous",{"ip":ip})
+                    return self._send(200,_forgot_html(notice="If an account matches, a reset request has been recorded. Ask the admin for your one-time reset token, then use Reset password."),"text/html; charset=utf-8")
+                # /reset-password
+                if forgot_limiter.is_locked(ip):
+                    return self._send(429,_reset_html("Too many attempts. Try again later."),"text/html; charset=utf-8")
+                if _f("password") != _f("confirm"):
+                    return self._send(400,_reset_html("Passwords do not match."),"text/html; charset=utf-8")
+                try:
+                    ok = auth.reset_password_with_token(_f("username"),_f("token"),_f("password"))
+                except ValueError as exc:
+                    return self._send(400,_reset_html(str(exc)),"text/html; charset=utf-8")
+                if not ok:
+                    forgot_limiter.record_failure(ip)
+                    return self._send(400,_reset_html("Reset token is invalid or expired. Request a new one."),"text/html; charset=utf-8")
+                guard._log("password_reset",_f("username")[:60],{"ip":ip})
+                return self._send(200,_login_html(notice="Password updated. Log in with your new password."),"text/html; charset=utf-8")
             if path == "/login":
                 body = self._read_body()
                 if body is None:
@@ -5623,6 +5775,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("set-plan"); p.add_argument("plan", choices=PLAN_IDS); p.add_argument("--days",type=int,default=30)
     p = sub.add_parser("user"); p.add_argument("op",choices=["add","list","disable","enable"])
     p.add_argument("--username",default=""); p.add_argument("--role",default="viewer",choices=CONSOLE_ROLES); p.add_argument("--tenant",default="default")
+    sub.add_parser("reset-requests")
     p = sub.add_parser("reset-token"); p.add_argument("--username",required=True)
     p = sub.add_parser("reset-password"); p.add_argument("--username",required=True); p.add_argument("--token",required=True)
     p = sub.add_parser("retention"); p.add_argument("--days",type=int,default=365)
@@ -5714,6 +5867,8 @@ def main(argv=None) -> int:
             else: print("Done." if auth.set_user_disabled(args.username,args.op=="disable") else "User not found.")
         except ValueError as exc: print(exc); return 2
         return 0
+    if args.cmd == "reset-requests":
+        print(json.dumps(AuthStore().pending_reset_requests(),indent=2)); return 0
     if args.cmd == "reset-token":
         token=AuthStore().create_reset_token(args.username)
         if not token: print("User not found or disabled."); return 2

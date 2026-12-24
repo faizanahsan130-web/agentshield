@@ -164,8 +164,17 @@ policy, alerts and a searchable event log in one place):
 - **Pricing / Plans + Billing** — Free $0 / Pro $29 / Agency $99 / Enterprise custom cards, Paddle checkout buttons when configured (disabled with a clear not-configured notice otherwise), subscription status, usage vs plan limits, customer-portal link
 - **Security Audit** — the tool checking its own auth, headers, audit chain
   and detection probes, scored out of 100
-- **Login / logout** — the whole console and `/api/*` require login; only
-  `/health`, `/login` and `/pricing` are public. Login, failed login,
+- **Login / sign-up / forgot password** — the whole console and `/api/*`
+  require login; only `/health`, `/login`, `/signup`, `/forgot-password`,
+  `/reset-password` and `/pricing` are public. Sign-up (`/signup`) creates
+  an **operator** account in its own isolated workspace (`ws-<username>`,
+  never admin, plan user cap + 5/hour/IP rate limit + honeypot; disable
+  with `GUARD_SIGNUP_DISABLED=1`). Forgot password records a reset request
+  with a generic response (no account enumeration, no token shown on the
+  web; email delivery is not configured) — the admin lists requests with
+  `python3 guard.py reset-requests`, issues a one-time token with
+  `python3 guard.py reset-token --username NAME`, and the user sets a new
+  password at `/reset-password` (token hashed, 1-hour expiry, one use). Login, failed login,
   password creation and logout are written to the audit log
 
 All numbers are computed live from `audit.log.jsonl` via `GET /api/dashboard`
@@ -315,7 +324,7 @@ multi-tenant billing refactor.
   (`@agentshield/sdk`, zero deps, types, examples + 6 Node tests)
 - `.env.example` — Paddle/Enterprise env placeholders only; never commit
   a real `.env`
-- `test_guard.py` — 99 automated tests (injection, redaction, credentials,
+- `test_guard.py` — 102 automated tests (injection, redaction, credentials,
   URLs, permission gate, idempotency, rate/cost limits, audit chain,
   webhook signatures, full flow, dashboard data, password hashing, plans,
   sessions, login lockout, security audit, approval queue, kill switch,

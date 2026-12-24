@@ -95,6 +95,8 @@ import math
 import os
 import re
 import secrets
+import smtplib
+from email.message import EmailMessage
 import sys
 import threading
 import time
@@ -106,7 +108,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
-VERSION = "4.1.0"
+VERSION = "4.2.0"
 HERE = Path(__file__).resolve().parent
 
 # ---------------------------------------------------------------- findings
@@ -2311,7 +2313,7 @@ def paddle_public_status(auth, tenant="default", agents_used=0):
     cfg = paddle_config()
     billing = auth.billing_state()
     sub = billing.get("subscription") or {}
-    status = auth.plan_status()
+    status = auth.plan_status(tenant)
     return {
         "configured": cfg["checkout_ready"] and cfg["webhook_ready"],
         "checkout_ready": cfg["checkout_ready"],
@@ -2329,7 +2331,9 @@ def paddle_public_status(auth, tenant="default", agents_used=0):
                           ("id", "status", "plan", "customer_id",
                            "current_period_end", "cancel_at_period_end",
                            "tenant", "updated_at")} if sub else None),
-        "usage": auth.usage_status(),
+        "usage": auth.usage_status(tenant),
+        "plan_status": status,
+        "trial": {"state":status.get("state"),"days_remaining":status.get("trial_days_remaining",0),"start":status.get("trial_start"),"end":status.get("trial_end")},
         "agents": {"used": agents_used,
                    "limit": plan_limits(status["plan"])["agents"]},
         "workspace": tenant,
@@ -2528,6 +2532,28 @@ def process_paddle_webhook(auth, raw_body: bytes, signature_header: str,
                                       transaction=transaction)
     return {**result, "event_id": event_id}
 
+
+
+def smtp_config():
+    return {"host":os.environ.get("GUARD_SMTP_HOST","").strip(),
+            "port":int(os.environ.get("GUARD_SMTP_PORT","587") or 587),
+            "user":os.environ.get("GUARD_SMTP_USER","").strip(),
+            "password":os.environ.get("GUARD_SMTP_PASSWORD",""),
+            "from":os.environ.get("GUARD_SMTP_FROM","").strip(),
+            "tls":os.environ.get("GUARD_SMTP_TLS","1")!="0"}
+def email_verification_configured():
+    c=smtp_config(); return bool(c["host"] and c["from"])
+def send_verification_email(to_email,code):
+    c=smtp_config()
+    if not email_verification_configured(): return False
+    msg=EmailMessage(); msg["Subject"]="Your AgentShield verification code"
+    msg["From"]=c["from"]; msg["To"]=to_email
+    msg.set_content(f"Your AgentShield verification code is {code}. It expires in 10 minutes. If you did not sign up, ignore this email.")
+    with smtplib.SMTP(c["host"],c["port"],timeout=15) as srv:
+        if c["tls"]: srv.starttls()
+        if c["user"]: srv.login(c["user"],c["password"])
+        srv.send_message(msg)
+    return True
 
 class AuthStore:
     """Admin login + current plan, stored next to guard.py as JSON.
@@ -2739,14 +2765,14 @@ class AuthStore:
         return []
     def users_public(self):
         self._reload()
-        out=[{k:v for k,v in u.items() if k not in ("password","reset")} for u in self._users()]
+        out=[{k:v for k,v in u.items() if k not in ("password","reset","email_verify","login_otp")} for u in self._users()]
         if not out and self.data.get("password"):
             out=[{"username":self.username,"role":"admin","tenant":"default","legacy":True}]
         return out
     def _check_password_strength(self,password):
         if len(password or "")<10: raise ValueError("Password must be at least 10 characters")
         if (password or "").lower() in _WEAK_PASSWORDS: raise ValueError("That password is too common")
-    def create_user(self,username,password,role="viewer",tenant="default",allowed_roles=None,email=None,signup=False):
+    def create_user(self,username,password,role="viewer",tenant="default",allowed_roles=None,email=None,signup=False,email_verified=True):
         self._reload(); self._check_password_strength(password)
         username=(username or "").strip()[:60]; tenant=(tenant or "default").strip()[:60] or "default"
         if not username: raise ValueError("Username required")
@@ -2763,15 +2789,26 @@ class AuthStore:
             if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",email): raise ValueError("Enter a valid email address")
             if any((u.get("email") or "").lower()==email for u in users): raise ValueError("Email already registered")
         limits=plan_limits(self.plan)
-        if len(users)>=limits["users"]: raise ValueError(f"Plan '{self.plan}' allows {limits['users']} users; upgrade to add more")
-        tenants={u.get("tenant","default") for u in users}|{tenant}
-        # Public signup gets its own isolated workspace; the plan user cap
-        # above still bounds abuse, so tenant-count is not double-counted.
-        if not signup and len(tenants)>limits["tenants"]: raise ValueError(f"Plan '{self.plan}' allows {limits['tenants']} tenant(s)")
+        if signup:
+            # Each public signup is its OWN workspace on its own Free plan;
+            # it must not count against the deployment admin's plan cap
+            # (that blocked testers once admin+1 existed). Abuse is bounded
+            # by the per-IP rate limit plus this deployment-wide signup cap.
+            try: signup_cap=max(1,int(os.environ.get("GUARD_SIGNUP_MAX","500")))
+            except ValueError: signup_cap=500
+            if sum(1 for u in users if u.get("source")=="signup")>=signup_cap:
+                raise ValueError("Sign-up is temporarily full on this deployment; ask the admin for an account")
+        else:
+            # Plan user cap applies per workspace, not across signups.
+            if sum(1 for u in users if u.get("tenant","default")==tenant)>=limits["users"]:
+                raise ValueError(f"Plan '{self.plan}' allows {limits['users']} users; upgrade to add more")
+            tenants={u.get("tenant","default") for u in users if u.get("source")!="signup"}|{tenant}
+            if len(tenants)>limits["tenants"]: raise ValueError(f"Plan '{self.plan}' allows {limits['tenants']} tenant(s)")
         user={"username":username,"role":role,"tenant":tenant,
               "password":hash_password(password),"created_at":int(time.time()),"disabled":False}
         if email: user["email"]=email
         if signup: user["source"]="signup"
+        user["email_verified"]=bool(email_verified)
         users.append(user); self._save()
         return {k:v for k,v in user.items() if k!="password"}
     def set_user_disabled(self,username,disabled=True):
@@ -2785,6 +2822,7 @@ class AuthStore:
         for u in self._users():
             if u.get("username")==username:
                 if u.get("disabled"): return None
+                if u.get("email_verified") is False: return None
                 if verify_password(password or "",u.get("password") or {}):
                     return {"username":username,"role":u.get("role","viewer"),"tenant":u.get("tenant","default")}
                 return None
@@ -2828,8 +2866,101 @@ class AuthStore:
             raise ValueError("That username is reserved")
         if not (email or "").strip():
             raise ValueError("Email is required for password recovery")
-        return self.create_user(username,password,role="operator",
-                                tenant=f"ws-{username}",email=email,signup=True)
+        configured=email_verification_configured()
+        created=self.create_user(username,password,role="operator",
+                                tenant=f"ws-{username}",email=email,signup=True,
+                                email_verified=not configured)
+        created["subscription"]=self.start_trial(created.get("tenant"),email)
+        created["needs_verification"]=configured
+        created["verification_configured"]=configured
+        if configured:
+            code=self.issue_email_code(username)
+            try: created["email_sent"]=send_verification_email(email.strip().lower(),code)
+            except Exception: created["email_sent"]=False
+        return created
+    def issue_email_code(self,username):
+        self._reload()
+        for u in self._users():
+            if u.get("username")==username:
+                code=f"{secrets.randbelow(1000000):06d}"
+                prev=u.get("email_verify") or {}
+                u["email_verify"]={"hash":hashlib.sha256(code.encode()).hexdigest(),
+                    "expires":int(time.time())+600,"attempts":0,
+                    "resends":int(prev.get("resends") or 0),
+                    "last_sent":int(time.time())}
+                self._save(); return code
+        return None
+    def verify_email_code(self,username,code):
+        self._reload()
+        for u in self._users():
+            if u.get("username")==(username or "").strip().lower():
+                v=u.get("email_verify") or {}
+                if u.get("email_verified"): return True
+                if int(v.get("expires") or 0)<int(time.time()): return False
+                if int(v.get("attempts") or 0)>=5: return False
+                v["attempts"]=int(v.get("attempts") or 0)+1
+                ok=hmac.compare_digest(v.get("hash",""),hashlib.sha256((code or "").strip().encode()).hexdigest())
+                if ok:
+                    u["email_verified"]=True; u.pop("email_verify",None)
+                else: u["email_verify"]=v
+                self._save(); return ok
+        return False
+    def resend_email_code(self,username):
+        """Returns (ok, message). Limit: 3 resends, 60s cooldown."""
+        if not email_verification_configured():
+            return False,"Email verification is not configured on this deployment."
+        self._reload()
+        for u in self._users():
+            if u.get("username")==(username or "").strip().lower() and not u.get("email_verified"):
+                v=u.get("email_verify") or {}
+                if int(time.time())-int(v.get("last_sent") or 0)<60:
+                    return False,"Please wait a minute before requesting another code."
+                if int(v.get("resends") or 0)>=3:
+                    return False,"Resend limit reached. Ask the admin for help."
+                code=self.issue_email_code(u["username"])
+                # issue resets resends from prev; increment now
+                self._reload()
+                for u2 in self._users():
+                    if u2.get("username")==u["username"]:
+                        u2["email_verify"]["resends"]=int(v.get("resends") or 0)+1; self._save()
+                try: send_verification_email(u.get("email") or "",code)
+                except Exception: return False,"Could not send email. Try again later."
+                return True,"A new code was sent to your email."
+        return False,"No unverified account matches that username."
+    def user_email(self,username):
+        for u in self._users():
+            if u.get("username")==username: return u.get("email")
+        if username==self.username:
+            return os.environ.get("GUARD_ADMIN_EMAIL","").strip().lower() or None
+        return None
+    def issue_login_code(self,username):
+        email=self.user_email(username)
+        if not email or not email_verification_configured(): return None
+        self._reload(); users=self.data.setdefault("users",[])
+        if not users and self.data.get("password"):
+            users.append({"username":self.username,"role":"admin","tenant":"default","password":self.data["password"],"created_at":int(time.time())})
+        for u in users:
+            if u.get("username")==username:
+                code=f"{secrets.randbelow(1000000):06d}"
+                u["login_otp"]={"hash":hashlib.sha256(code.encode()).hexdigest(),
+                    "expires":int(time.time())+600,"attempts":0,"last_sent":int(time.time())}
+                self._save()
+                send_verification_email(email,code)
+                return code
+        return None
+    def verify_login_code(self,username,code):
+        self._reload()
+        for u in self._users():
+            if u.get("username")==username:
+                v=u.get("login_otp") or {}
+                if int(v.get("expires") or 0)<int(time.time()): return False
+                if int(v.get("attempts") or 0)>=5: return False
+                v["attempts"]=int(v.get("attempts") or 0)+1
+                ok=hmac.compare_digest(v.get("hash",""),hashlib.sha256((code or "").strip().encode()).hexdigest())
+                if ok: u.pop("login_otp",None)
+                else: u["login_otp"]=v
+                self._save(); return ok
+        return False
     def request_password_reset(self,identifier):
         """Record a reset request; token is issued only via admin CLI /
         configured email delivery, never returned to the web caller.
@@ -2854,11 +2985,51 @@ class AuthStore:
         self._reload()
         return [r for r in self.data.get("reset_requests") or []
                 if int(r.get("expires") or 0)>int(time.time())]
+    def start_trial(self,tenant,email=None):
+        self._reload(); now=int(time.time())
+        try: days=max(0,int(os.environ.get("GUARD_TRIAL_DAYS","14")))
+        except ValueError: days=14
+        subs=self.data.setdefault("subscriptions",{})
+        # abuse: same email/workspace only once ever
+        used=self.data.setdefault("trial_used_emails",[])
+        key=(email or tenant or "").strip().lower()
+        if tenant in subs or (key and key in used):
+            return self.plan_status(tenant)
+        if key: used.append(key)
+        subs[tenant]={"plan":"pro","state":"trialing","source":"trial",
+          "trial_start":now,"trial_end":now+days*86400,"trial_days":days,
+          "created_at":now,"updated_at":now}
+        self._save(); return self.plan_status(tenant)
+    def process_trial_expirations(self,now=None):
+        self._reload(); now=int(now or time.time()); changed=[]
+        for tenant,sub in (self.data.get("subscriptions") or {}).items():
+            if sub.get("state")=="trialing" and int(sub.get("trial_end") or 0)<=now:
+                sub.update({"plan":"free","state":"expired","expired_at":now,"updated_at":now})
+                changed.append(tenant)
+        if changed: self._save()
+        return changed
     def billing_state(self):
         self._reload()
         return dict(self.data.get("billing") or {})
-    def plan_status(self):
+    def plan_status(self,tenant=None):
         self._reload()
+        if tenant and tenant!="default":
+            self.process_trial_expirations()
+            sub=(self.data.get("subscriptions") or {}).get(tenant)
+            if sub:
+                now=int(time.time()); state=sub.get("state","free")
+                plan=sub.get("plan") if sub.get("plan") in PLAN_IDS else "free"
+                if state=="trialing": plan="pro"
+                if state in ("expired","cancelled"): plan="free"
+                rem=max(0,int(sub.get("trial_end") or 0)-now) if state=="trialing" else 0
+                return {"plan":plan,"configured_plan":plan,"state":state,
+                  "subscription_status":state,"source":sub.get("source","trial"),
+                  "trial_start":sub.get("trial_start"),"trial_end":sub.get("trial_end"),
+                  "trial_days_remaining":(rem+86399)//86400 if rem else 0,
+                  "expires_at":sub.get("trial_end") if state=="trialing" else sub.get("current_period_end"),
+                  "expired":state=="expired","limits":plan_limits(plan),
+                  "checkout_connected":paddle_config()["checkout_ready"]}
+            return {"plan":"free","configured_plan":"free","state":"free","subscription_status":"free","source":"free","trial_days_remaining":0,"expired":False,"limits":plan_limits("free"),"checkout_connected":paddle_config()["checkout_ready"]}
         billing = self.data.get("billing") or {}
         sub = billing.get("subscription") or {}
         now = int(time.time())
@@ -2892,11 +3063,11 @@ class AuthStore:
                 "source": self.data.get("plan_source", "manual"),
                 "subscription_status": (sub.get("status") if sub else None),
                 "checkout_connected": paddle_config()["checkout_ready"]}
-    def usage_status(self):
+    def usage_status(self,tenant=None):
         self._reload()
         month = time.strftime("%Y-%m")
-        used = int((self.data.get("usage") or {}).get(month) or 0)
-        limit = plan_limits(self.plan)["monthly_checks"]
+        used = int(((self.data.get("usage_by_tenant") or {}).get(tenant or "default") or {}).get(month) or ((self.data.get("usage") or {}).get(month) or 0) if not tenant else ((self.data.get("usage_by_tenant") or {}).get(tenant) or {}).get(month) or 0)
+        limit = plan_limits(self.plan_status(tenant)["plan"])["monthly_checks"]
         return {"month": month, "used": used, "limit": limit,
                 "remaining": max(0, limit - used)}
     def apply_billing_event(self, event_id, event_type, subscription=None,
@@ -2916,6 +3087,12 @@ class AuthStore:
                                  "at": int(time.time())}
         if subscription is not None:
             billing["subscription"] = subscription
+            tenant=subscription.get("tenant")
+            if tenant:
+                st=str(subscription.get("status") or "").lower()
+                state={"active":"active","trialing":"trialing","past_due":"past_due","canceled":"cancelled","cancelled":"cancelled","paused":"cancelled"}.get(st,"expired")
+                prev=(self.data.setdefault("subscriptions",{}).get(tenant) or {})
+                self.data["subscriptions"][tenant]={**prev,"plan":subscription.get("plan","free"),"state":state,"source":"paddle","current_period_end":subscription.get("current_period_end"),"updated_at":int(time.time())}
             self.data["manual_override"] = False
             self.data["plan_source"] = "paddle"
         if transaction is not None:
@@ -2923,12 +3100,13 @@ class AuthStore:
         self._save()
         return {"duplicate": False, "event_type": event_type,
                 "plan": self.plan}
-    def record_usage(self,amount=1):
+    def record_usage(self,amount=1,tenant=None):
         self._reload()
         month=time.strftime("%Y-%m")
-        usage=self.data.setdefault("usage",{})
+        usage=self.data.setdefault("usage_by_tenant",{}).setdefault(tenant or "default",{})
+        if month not in usage and (self.data.get("usage") or {}).get(month) is not None and (not tenant or tenant=='default'): usage[month]=int(self.data["usage"][month])
         used=int(usage.get(month) or 0)
-        limit=plan_limits(self.plan)["monthly_checks"]
+        limit=plan_limits(self.plan_status(tenant)["plan"])["monthly_checks"]
         if used+amount>limit: return {"ok":False,"used":used,"limit":limit,"month":month}
         usage[month]=used+amount; self._save()
         return {"ok":True,"used":usage[month],"limit":limit,"month":month}
@@ -3818,7 +3996,7 @@ async function loadPlans(){
  const d=await api("/api/plans");
  document.getElementById("userMeta").textContent=
   "Logged in as "+d.user+" · Plan: "+d.current_plan.toUpperCase();
- const billing=d.billing||{};
+ const billing=d.billing||{}; const tr=billing.trial||{}; if(tr.state==="trialing")document.getElementById("billingBox").innerHTML=`<div class="verdict allow">14-day Pro trial: ${tr.days_remaining} day(s) remaining · ends ${new Date(tr.end*1000).toLocaleDateString()}</div>`; else if(tr.state==="expired")document.getElementById("billingBox").innerHTML=`<div class="verdict review">Trial expired — you are on Free. Your data is preserved. Upgrade to Pro or Agency anytime.</div>`;
  document.getElementById("plans").innerHTML=d.plans.map(p=>{
   const bp=(billing.plans||[]).find(x=>x.id===p.id)||{};
   const price=p.price_usd_month===null?"Custom":"$"+p.price_usd_month;
@@ -4245,7 +4423,7 @@ def _signup_html(error=""):
     return _auth_page("Create account",
       "Create your own isolated AgentShield workspace. You get an operator "
       "account in your own workspace — never admin, and you cannot see "
-      "anyone else's data.",
+      "anyone else's data."+(" A 6-digit verification code will be emailed to you." if email_verification_configured() else " Email verification is not configured on this deployment, so your account activates immediately."),
       err+"""<form method="post" action="/signup">
 <label>Username</label><input name="username" required autocomplete="username" minlength="3" maxlength="32">
 <label>Email (for password recovery)</label><input type="email" name="email" required autocomplete="email">
@@ -4254,6 +4432,38 @@ def _signup_html(error=""):
 <input name="website" tabindex="-1" autocomplete="off" style="display:none" aria-hidden="true">
 <button type="submit">Create account</button></form>""",
       'Already have an account? <a href="/login">Log in</a> · <a href="/pricing">Pricing / Plans</a>')
+
+def _verify_html(error="",notice="",username=""):
+    msg=(f'<div class="err">{_esc(error)}</div>' if error else "")+(f'<div class="ok">{_esc(notice)}</div>' if notice else "")
+    if not email_verification_configured():
+        intro="Email verification is not configured on this deployment (no SMTP set), so new accounts activate immediately. Ask the admin to configure GUARD_SMTP_* to require codes."
+    else:
+        intro="We emailed you a 6-digit code. It expires in 10 minutes. Enter it to activate your account."
+    return _auth_page("Verify email",intro,
+      msg+f"""<form method="post" action="/verify-email">
+<label>Username</label><input name="username" required autocomplete="username" value="{_esc(username)}">
+<label>6-digit code</label><input name="code" required inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+<button type="submit">Verify email</button></form>
+<form method="post" action="/resend-code">
+<label>Username (resend)</label><input name="username" required autocomplete="username" value="{_esc(username)}">
+<button type="submit">Resend code</button></form>""",
+      '<a href="/login">Log in</a> · <a href="/signup">Create account</a>')
+
+def _login_otp_html(token,username,error="",notice=""):
+    msg=(f'<div class="err">{_esc(error)}</div>' if error else "")+(f'<div class="ok">{_esc(notice)}</div>' if notice else "")
+    return _auth_page("Verify login",
+      "Password correct. We emailed a 6-digit code to your account email; "
+      "enter it within 10 minutes to finish logging in. No session is "
+      "created until the code is verified.",
+      msg+f"""<form method="post" action="/verify-login">
+<input type="hidden" name="token" value="{_esc(token)}">
+<label>Username</label><input name="username" required value="{_esc(username)}" readonly>
+<label>6-digit code</label><input name="code" required inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+<button type="submit">Verify and log in</button></form>
+<form method="post" action="/resend-login-code">
+<input type="hidden" name="token" value="{_esc(token)}">
+<button type="submit">Resend code</button></form>""",
+      '<a href="/login">Back to log in</a>')
 
 def _forgot_html(error="",notice=""):
     msg=(f'<div class="err">{_esc(error)}</div>' if error else "")+(f'<div class="ok">{_esc(notice)}</div>' if notice else "")
@@ -4496,6 +4706,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
     limiter = LoginLimiter()
     signup_limiter = LoginLimiter(max_failures=5, window_seconds=3600)
     forgot_limiter = LoginLimiter(max_failures=5, window_seconds=3600)
+    pending_logins = {}
     api_limiter = RateLimiter(max_requests=api_rate_limit, window_seconds=60,
                               max_cost=1e9, cost_window_seconds=3600)
     secure_cookie = os.environ.get("GUARD_COOKIE_SECURE") == "1"
@@ -4605,9 +4816,9 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
             if existing and update:
                 return None
             used = len(guard.policy.list_agents(tenant))
-            limit = plan_limits(auth.plan)["agents"]
+            limit = plan_limits(auth.plan_status(tenant)["plan"])["agents"]
             if used >= limit:
-                return (f"plan '{auth.plan}' allows {limit} registered "
+                return (f"plan '{auth.plan_status(tenant)[chr(39)+'plan'+chr(39)] if False else auth.plan_status(tenant)['plan']}' allows {limit} registered "
                         f"agents in this workspace; upgrade to add more")
             return None
 
@@ -4667,7 +4878,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                     raise _V1Error(403, "forbidden",
                                    f"role required: {'/'.join(roles)}")
             def plan_check():
-                usage = auth.record_usage(1)
+                usage = auth.record_usage(1, tenant)
                 if not usage["ok"]:
                     raise _V1Error(429, "rate_limited",
                                    "monthly plan check limit reached")
@@ -5179,19 +5390,44 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
             user = self._user()
             if path == "/health":
                 return self._json(200, {"ok": True, "version": VERSION})
+            if path in ("/verify-login","/resend-login-code"):
+                body=self._read_body()
+                if body is None: return
+                form=parse_qs(body.decode(errors="replace"))
+                def _g(n): return (form.get(n) or [""])[0]
+                pend=pending_logins.get(_g("token"))
+                if not pend or pend["expires"]<time.time():
+                    pending_logins.pop(_g("token"),None)
+                    return self._send(400,_login_html("Login code session expired. Log in again."),"text/html; charset=utf-8")
+                ident=pend["ident"]
+                if path=="/resend-login-code":
+                    if time.time()-pend["last"]<60 or pend["resends"]>=3:
+                        return self._send(429,_login_otp_html(_g("token"),ident["username"],error="Resend limit: wait a minute, max 3 resends."),"text/html; charset=utf-8")
+                    try: auth.issue_login_code(ident["username"])
+                    except Exception:
+                        return self._send(502,_login_otp_html(_g("token"),ident["username"],error="Could not send email."),"text/html; charset=utf-8")
+                    pend["resends"]+=1; pend["last"]=time.time(); pend["expires"]=time.time()+600
+                    return self._send(200,_login_otp_html(_g("token"),ident["username"],notice="New code sent."),"text/html; charset=utf-8")
+                if not auth.verify_login_code(ident["username"],_g("code")):
+                    limiter.record_failure(ip)
+                    return self._send(401,_login_otp_html(_g("token"),ident["username"],error="Code is invalid or expired."),"text/html; charset=utf-8")
+                pending_logins.pop(_g("token"),None)
+                token=sessions.create(ident["username"],ident["role"],ident["tenant"])
+                guard._log("login",ident["username"],{"tenant":ident["tenant"],"role":ident["role"],"otp":True})
+                return self._redirect("/",{"Set-Cookie":self._cookie(token,sessions.ttl)})
             if path == "/login":
                 if user:
                     return self._redirect("/")
                 return self._send(200, _login_html(
                     setup=not auth.is_configured),
                     "text/html; charset=utf-8")
-            if path in ("/signup","/forgot-password","/reset-password"):
+            if path in ("/signup","/forgot-password","/reset-password","/verify-email"):
                 if user:
                     return self._redirect("/")
                 if not auth.is_configured:
                     return self._redirect("/login")
                 page={"/signup":_signup_html,"/forgot-password":_forgot_html,
-                      "/reset-password":_reset_html}[path]
+                      "/reset-password":_reset_html,"/verify-email":_verify_html}[path]
                 return self._send(200, page(), "text/html; charset=utf-8")
             if path == "/pricing":
                 return self._send(200, _pricing_html(auth.plan, bool(user)),
@@ -5293,7 +5529,7 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                     ident=self._identity() or {}
                     data = _dashboard_data(guard, ident.get("tenant"))
                     data["user"] = user; data["role"]=ident.get("role"); data["tenant"]=ident.get("tenant")
-                    data["plan"] = auth.plan; data["plan_status"]=auth.plan_status()
+                    data["plan_status"]=auth.plan_status(ident.get("tenant")); data["plan"]=data["plan_status"]["plan"]
                     return self._json(200, data)
                 if path in ("/api/report.json","/api/report.html"):
                     ident=self._identity() or {}
@@ -5322,8 +5558,7 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                 if path == "/api/me":
                     ident=self._identity() or {}
                     return self._json(200, {"user": user,"role":ident.get("role"),
-                        "tenant":ident.get("tenant"),"plan": auth.plan,
-                        "plan_status":auth.plan_status()})
+                        "tenant":ident.get("tenant"),"plan":auth.plan_status(ident.get("tenant"))["plan"],"plan_status":auth.plan_status(ident.get("tenant"))})
             return self._json(404, {"error": "not found"})
 
         def do_POST(self):
@@ -5340,7 +5575,7 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                     guard._log("logout", user, {})
                 return self._redirect(
                     "/login", {"Set-Cookie": self._cookie("", 0)})
-            if path in ("/signup","/forgot-password","/reset-password"):
+            if path in ("/signup","/forgot-password","/reset-password","/verify-email","/resend-code"):
                 body = self._read_body()
                 if body is None:
                     return
@@ -5364,7 +5599,21 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                         return self._send(400,_signup_html(str(exc)),"text/html; charset=utf-8")
                     guard._log("user_signup",created["username"],
                                {"tenant":created["tenant"],"role":created["role"],"ip":ip})
-                    return self._send(200,_login_html(notice="Account created. Log in with your new username and password."),"text/html; charset=utf-8")
+                    if created.get("needs_verification"):
+                        note="Account created. Enter the 6-digit code emailed to you." if created.get("email_sent") else "Account created, but the code email could not be sent. Use Resend code."
+                        return self._send(200,_verify_html(notice=note,username=created["username"]),"text/html; charset=utf-8")
+                    return self._send(200,_login_html(notice="Account created. Log in with your new username and password. (Email verification is not configured on this deployment.)"),"text/html; charset=utf-8")
+                if path == "/verify-email":
+                    if forgot_limiter.is_locked(ip):
+                        return self._send(429,_verify_html("Too many attempts. Try again later.",username=_f("username")),"text/html; charset=utf-8")
+                    if auth.verify_email_code(_f("username"),_f("code")):
+                        guard._log("email_verified",_f("username")[:60],{"ip":ip})
+                        return self._send(200,_login_html(notice="Email verified. Log in with your username and password."),"text/html; charset=utf-8")
+                    forgot_limiter.record_failure(ip)
+                    return self._send(400,_verify_html("Code is invalid, expired, or attempts exceeded. Request a new code.",username=_f("username")),"text/html; charset=utf-8")
+                if path == "/resend-code":
+                    ok,msg=auth.resend_email_code(_f("username"))
+                    return self._send(200 if ok else 400,_verify_html(notice=msg if ok else "",error="" if ok else msg,username=_f("username")),"text/html; charset=utf-8")
                 if path == "/forgot-password":
                     if forgot_limiter.is_locked(ip):
                         return self._send(429,_forgot_html("Too many reset requests from this network. Try again later."),"text/html; charset=utf-8")
@@ -5431,6 +5680,14 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                         "text/html; charset=utf-8")
                 limiter.reset(ip)
                 ident=auth.verify_user(username,password) or {"username":auth.username,"role":"admin","tenant":"default"}
+                if email_verification_configured() and auth.user_email(ident["username"]):
+                    try: auth.issue_login_code(ident["username"])
+                    except Exception:
+                        return self._send(502,_login_html("Could not email your login code. Try again later."),"text/html; charset=utf-8")
+                    ptoken=secrets.token_urlsafe(24)
+                    pending_logins[ptoken]={"ident":ident,"expires":time.time()+600,"resends":0,"last":time.time()}
+                    guard._log("login_otp_sent",ident["username"],{"tenant":ident["tenant"],"ip":ip})
+                    return self._send(200,_login_otp_html(ptoken,ident["username"],notice="Code sent to your email."),"text/html; charset=utf-8")
                 token = sessions.create(ident["username"],ident["role"],ident["tenant"])
                 guard._log("login", ident["username"], {"tenant":ident["tenant"],"role":ident["role"]})
                 _slog("login",user=ident["username"],tenant=ident["tenant"])
@@ -5556,7 +5813,7 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                 if path in ("/api/scan","/api/scan-output","/api/action","/api/tool-call"):
                     if ident.get("role")=="viewer":
                         return self._json(403,{"error":"viewer role is read-only"})
-                    usage=auth.record_usage(1)
+                    usage=auth.record_usage(1, ident.get('tenant'))
                     if not usage["ok"]:
                         return self._json(429,{"error":"monthly plan check limit reached","usage":usage})
                 if path in ("/api/approvals/decide","/api/agents/pause","/api/policy/phrase",

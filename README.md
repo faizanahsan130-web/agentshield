@@ -324,7 +324,7 @@ multi-tenant billing refactor.
   (`@agentshield/sdk`, zero deps, types, examples + 6 Node tests)
 - `.env.example` — Paddle/Enterprise env placeholders only; never commit
   a real `.env`
-- `test_guard.py` — 102 automated tests (injection, redaction, credentials,
+- `test_guard.py` — 108 automated tests (injection, redaction, credentials,
   URLs, permission gate, idempotency, rate/cost limits, audit chain,
   webhook signatures, full flow, dashboard data, password hashing, plans,
   sessions, login lockout, security audit, approval queue, kill switch,
@@ -379,3 +379,8 @@ multi-tenant billing refactor.
 - **Troubleshooting:** login locked = 5 failures, wait 5 minutes; 403 on scan
   = viewer role is read-only; 429 = monthly plan check limit reached;
   dashboard empty for a tenant = that tenant has no audit events yet.
+
+
+## Free signup & 14-day Pro trial
+
+New signups get a 14-day Pro trial (no card), then automatically move to Free with data preserved. Billing shows trial days remaining/expiry and upgrade options. States: free, trialing, active, past_due, cancelled, expired. Same email/workspace cannot repeat a trial. Paid activation remains verified Paddle webhook only; production billing is not claimed until Paddle is configured/tested.

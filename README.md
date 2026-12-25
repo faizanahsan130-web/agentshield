@@ -160,7 +160,7 @@ policy, alerts and a searchable event log in one place):
   verify/restore with a pre-restore safety backup, scheduled backups and
   backup history; login-only
 - **Integrations** — connected agents, API-key management (create/rotate/revoke, scopes, expiry), integration test/disconnect, organizations & workspaces, real usage/latency
-- **Developer Portal** — Universal API v1 endpoint reference, error codes, Python + JS/TS SDK install/quick-start, live usage
+- **Developer Portal** — Universal API v1 endpoint reference, error codes, live usage
 - **Pricing / Plans + Billing** — Free $0 / Pro $29 / Agency $99 / Enterprise custom cards, Paddle checkout buttons when configured (disabled with a clear not-configured notice otherwise), subscription status, usage vs plan limits, customer-portal link
 - **Security Audit** — the tool checking its own auth, headers, audit chain
   and detection probes, scored out of 100
@@ -213,7 +213,7 @@ In n8n/Make, use the Universal API with a scoped API key: POST
 and branch on `ALLOW` / `REVIEW` / `BLOCK`. The legacy session API
 (`/api/scan`, `/api/action`) still works for the console.
 
-## Universal API v1 + SDKs
+## Universal API v1 (SDKs planned, not included in this repo yet)
 
 Base: `http://127.0.0.1:8765/api/v1` · Auth: `Authorization: Bearer
 <api-key>` (or `X-API-Key`), or the console session cookie. Role,
@@ -309,8 +309,7 @@ multi-tenant billing refactor.
 - Paddle Billing is implemented and tested with signed test payloads and
   a mocked Paddle API, but has **not** been run against a real Paddle
   sandbox/production account from this repo — follow the deployment
-  checklist and verify in sandbox before taking real money. The SDKs are
-  local folders, not published to PyPI/npm yet.
+  checklist and verify in sandbox before taking real money. The SDKs are planned and are not included in this repo yet; nothing is published to PyPI/npm.
 - Live Events refresh by 15-second polling, not websockets. The hash chain
   is tamper-evident; rewriting the whole file and recomputing every hash
   needs an external anchor to detect.
@@ -318,39 +317,17 @@ multi-tenant billing refactor.
 ## Files
 
 - `guard.py` — the complete engine, CLI and security console in one file
-- `dashboard.png` — console preview from a verified test run
-- `agentshield-python/` — Python SDK (`agentshield-python`, zero deps,
-  examples + 6 unit tests); `agentshield-js/` — JS/TS SDK
-  (`@agentshield/sdk`, zero deps, types, examples + 6 Node tests)
+- `README.md` — this document
+- `dashboard.png` — console preview image
+- `.gitignore` — keeps real `.env` files, caches, and runtime logs out of git
 - `.env.example` — Paddle/Enterprise env placeholders only; never commit
   a real `.env`
-- `test_guard.py` — 108 automated tests (injection, redaction, credentials,
-  URLs, permission gate, idempotency, rate/cost limits, audit chain,
-  webhook signatures, full flow, dashboard data, password hashing, plans,
-  sessions, login lockout, security audit, approval queue, kill switch,
-  API keys, tool-call screening, concurrent audit appends, live
-  login/API-key server tests, and backup/restore: encrypted round-trip,
-  tamper/zip-slip rejection, broken-audit refusal, login-only restore,
-  role-spoofing/approval-flag bypass regression, and Live Events:
-  outcome/date/search filtering, pagination, detail inspection,
-  CSV/JSON export, hash-chain tamper alert, failed-login alert,
-  identifier masking and secret-free audit storage, plus master-upgrade
-  tests: agent registry/permissions/disable, custom roles, policy
-  version/rollback, approval expiry/self-approval, alert severity/
-  acknowledge/resolve, overview risk/scanner history, scheduled backup
-  due/history, live HTTP route/RBAC checks, Universal API v1 end-to-end
-  (auth/scopes/key rotate-revoke-expiry, ALLOW/REVIEW/BLOCK, approval +
-  execution-grant replay block, tenant isolation, rate limit,
-  integrations/developer/usage, Python + JS SDKs against the live
-  server), and Paddle Billing (plans/limits, not-configured state,
-  mocked sandbox checkout, signed webhook activation/duplicate/cancel/
-  upgrade, unauthorized webhook, agent + usage limit enforcement)
 - `guard_auth.json` — created on first run: admin username, PBKDF2 password
   hash and current plan (never the plain password). Do not share this file
 - `backups/` — created by backup/restore: backup zips and pre-restore
   safety backups (owner-only permissions where the OS supports it)
-- `portfolio.md` — ready-to-paste portfolio description
-- `test-output.txt` — recorded test run
+
+**Planned / not included in this repo yet:** Python SDK (`agentshield-python/`), JS/TS SDK (`agentshield-js/`), automated tests (`test_guard.py`), `portfolio.md`, and `test-output.txt`.
 
 ## Configuration, deployment, privacy
 

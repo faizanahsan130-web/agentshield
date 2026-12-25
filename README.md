@@ -213,7 +213,7 @@ In n8n/Make, use the Universal API with a scoped API key: POST
 and branch on `ALLOW` / `REVIEW` / `BLOCK`. The legacy session API
 (`/api/scan`, `/api/action`) still works for the console.
 
-## Universal API v1 (SDKs planned, not included in this repo yet)
+## Universal API v1 + SDKs
 
 Base: `http://127.0.0.1:8765/api/v1` · Auth: `Authorization: Bearer
 <api-key>` (or `X-API-Key`), or the console session cookie. Role,
@@ -309,7 +309,8 @@ multi-tenant billing refactor.
 - Paddle Billing is implemented and tested with signed test payloads and
   a mocked Paddle API, but has **not** been run against a real Paddle
   sandbox/production account from this repo — follow the deployment
-  checklist and verify in sandbox before taking real money. The SDKs are planned and are not included in this repo yet; nothing is published to PyPI/npm.
+  checklist and verify in sandbox before taking real money. The SDKs are
+  local folders, not published to PyPI/npm yet.
 - Live Events refresh by 15-second polling, not websockets. The hash chain
   is tamper-evident; rewriting the whole file and recomputing every hash
   needs an external anchor to detect.
@@ -317,17 +318,32 @@ multi-tenant billing refactor.
 ## Files
 
 - `guard.py` — the complete engine, CLI and security console in one file
-- `README.md` — this document
-- `dashboard.png` — console preview image
-- `.gitignore` — keeps real `.env` files, caches, and runtime logs out of git
+- `dashboard.png` — console preview from a verified test run
+- `agentshield-python/` — Python SDK (`agentshield-python`, zero deps,
+  examples + 6 unit tests); `agentshield-js/` — JS/TS SDK
+  (`@agentshield/sdk`, zero deps, types, examples + 6 Node tests)
 - `.env.example` — Paddle/Enterprise env placeholders only; never commit
   a real `.env`
-- `guard_auth.json` — created on first run: admin username, PBKDF2 password
-  hash and current plan (never the plain password). Do not share this file
-- `backups/` — created by backup/restore: backup zips and pre-restore
-  safety backups (owner-only permissions where the OS supports it)
-
-**Planned / not included in this repo yet:** Python SDK (`agentshield-python/`), JS/TS SDK (`agentshield-js/`), automated tests (`test_guard.py`), `portfolio.md`, and `test-output.txt`.
+- `test_guard.py` — 108 automated tests: detection rules (prompt injection,
+  PII, secrets, homoglyph/zero-width, encoded payloads, markdown-image
+  exfiltration), roles/approvals/idempotency/budgets, audit-chain tamper
+  detection, console auth + CSRF + lockout + CSP, multi-user RBAC + invites +
+  2FA setup, password reset, universal API + tenancy isolation + plan limits,
+  Paddle webhook signature + plan mapping, API-key scopes + rotation, webhook
+  subscriptions, guardrail policies (allow/deny phrases, tool-call screening,
+  rate limits, DLP, kill switch, rollback, anomaly alerts), account
+  export/deletion, email verification, security headers, backup/restore,
+  data-retention purge, alert center, audit-log viewer/export, the policy
+  studio + versioning/rollback, billing portal/upgrade/downgrade/cancel flows,
+  invoice history, compliance exports (CSV/JSON/SIEM) + SOC 2 evidence pack,
+  white-label branding, developer portal + OpenAPI, and the Python SDK +
+  JS/TS SDK live round-trips against a running console
+- `guard_auth.json` / `guard_state.json` / `audit.log.jsonl` — created on
+  first run (owner-only permissions where the OS supports it)
+- `backups/` — in-console backups, created on demand (owner-only
+  permissions where the OS supports it)
+- `portfolio.md` — portfolio write-up
+- `test-output.txt` — recorded test run
 
 ## Configuration, deployment, privacy
 

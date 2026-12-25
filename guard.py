@@ -108,7 +108,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
-VERSION = "4.2.0"
+VERSION = "4.2.1"
 HERE = Path(__file__).resolve().parent
 
 # ---------------------------------------------------------------- findings
@@ -378,27 +378,51 @@ def check_url(url: str, allowlist=None) -> list:
     # decimal / hex / octal IP forms that browsers still resolve
     numeric = None
     try:
-        numeric = int(host, 0) if re.fullmatch(r"0x[0-9a-f]+|\d+", host) else None
+        if re.fullmatch(r"0x[0-9a-f]+", host):
+            numeric = int(host, 16)
+        elif re.fullmatch(r"0[0-7]+", host):
+            numeric = int(host, 8)
+        elif re.fullmatch(r"\d+", host):
+            numeric = int(host, 10)
     except ValueError:
         numeric = None
     if numeric is not None and numeric <= 0xFFFFFFFF:
         ip = ipaddress.ip_address(numeric)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        if not ip.is_global:
             findings.append(Finding("url", "encoded_private_ip", "critical", 65,
                                     f"Encoded IP form resolves to non-public {ip}"))
-    if host in ("localhost", "0.0.0.0", "::1", "[::1]") or host.endswith((".local", ".internal")):
+    # inet_aton short forms browsers resolve: 127.1, 0x7f.1, 0177.1, 10.1
+    parts = host.rstrip(".").split(".")
+    if 1 < len(parts) <= 4 and all(re.fullmatch(r"0x[0-9a-f]+|\d+", x) for x in parts):
+        try:
+            def _num(x):
+                if x.lower().startswith("0x"): return int(x, 16)
+                if len(x) > 1 and x.startswith("0"): return int(x, 8)
+                return int(x, 10)
+            nums = [_num(x) for x in parts]
+            if all(0 <= x <= 255 for x in nums[:-1]) and nums[-1] < 256 ** (5 - len(nums)):
+                value = nums[-1]
+                for i, x in enumerate(nums[:-1]):
+                    value += x << (8 * (3 - i))
+                ip = ipaddress.ip_address(value)
+                if not ip.is_global:
+                    findings.append(Finding("url", "encoded_private_ip", "critical", 65,
+                                            f"Short IP form resolves to non-public {ip}"))
+        except ValueError:
+            pass
+    if host.rstrip(".") in ("localhost", "0.0.0.0", "::1", "[::1]") or host.endswith((".local", ".internal")):
         findings.append(Finding("url", "internal_host", "critical", 65,
                                 "Points at an internal/local host"))
     if re.fullmatch(r"(?:0[0-7]+|\d+)(?:\.(?:0[0-7]+|\d+)){3}", host) and any(part.startswith("0") and len(part)>1 for part in host.split(".")):
         try:
             oct_ip = ipaddress.ip_address(".".join(str(int(part,8)) for part in host.split(".")))
-            if oct_ip.is_private or oct_ip.is_loopback or oct_ip.is_link_local or oct_ip.is_reserved:
+            if not oct_ip.is_global:
                 findings.append(Finding("url","octal_private_ip","critical",65,f"Octal IP form resolves to non-public {oct_ip}"))
         except ValueError:
             pass
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        if not ip.is_global:
             findings.append(Finding("url", "private_ip", "critical", 65,
                                     f"Points at non-public IP {host} (SSRF / metadata risk)"))
     except ValueError:
@@ -425,8 +449,10 @@ def scan_urls(text: str, allowlist=None) -> list:
 
 def _policy_defaults():
     return {"block_phrases": [], "allow_phrases": [], "paused_agents": [],
-            "pause_all": False, "agents": {}, "alerts": {},
-            "custom_roles": {}, "policy_version": 0, "policy_versions": [],
+            "pause_all": False, "paused_tenants": [], "agents": {}, "alerts": {},
+            "block_phrases_by_tenant": {}, "allow_phrases_by_tenant": {},
+            "custom_roles": {}, "custom_roles_by_tenant": {},
+            "policy_version": 0, "policy_versions": [],
             "backup_schedule": {"enabled": False, "interval_hours": 24,
                                 "last_run": None, "next_run": None},
             "backup_history": [], "organizations": {}, "integrations": {},
@@ -454,7 +480,7 @@ class PolicyStore:
             self.data.setdefault(k, v)
     def _save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp = self.path.with_name(self.path.name + "." + secrets.token_hex(4) + ".tmp")
         tmp.write_text(json.dumps(self.data, indent=2, default=str))
         os.replace(tmp, self.path)
         try: os.chmod(self.path, 0o600)
@@ -466,7 +492,9 @@ class PolicyStore:
         self.data["policy_version"] = int(self.data.get("policy_version") or 0) + 1
         state = {k: json.loads(json.dumps(self.data.get(k), default=str))
                  for k in ("block_phrases", "allow_phrases", "paused_agents",
-                           "pause_all", "agents", "custom_roles")}
+                           "pause_all", "paused_tenants", "agents", "custom_roles",
+                           "block_phrases_by_tenant", "allow_phrases_by_tenant",
+                           "custom_roles_by_tenant")}
         versions = self.data.setdefault("policy_versions", [])
         versions.append({"version": self.data["policy_version"],
                          "ts": int(time.time()), "actor": str(actor)[:60],
@@ -476,38 +504,60 @@ class PolicyStore:
         with self._lock:
             out = fn(); self._snapshot_locked(note, actor); self._save(); return out
     # ---- phrases / kill switch (original behaviour preserved)
-    def add_block_phrase(self, phrase, actor="admin"):
+    def phrases(self, kind, tenant="default"):
+        tenant = tenant or "default"
+        if tenant == "default":
+            return list(self.data.get(f"{kind}_phrases") or [])
+        return list((self.data.get(f"{kind}_phrases_by_tenant") or {}).get(tenant) or [])
+    def _add_phrase(self, kind, phrase, actor, tenant):
         phrase = (phrase or "").strip()[:200]
+        tenant = tenant or "default"
+        if not phrase:
+            return self.phrases(kind, tenant)
         def fn():
-            if phrase and phrase.lower() not in [x.lower() for x in self.data["block_phrases"]]:
-                self.data["block_phrases"].append(phrase)
-            return self.data["block_phrases"]
-        return self._mutate(f"block phrase added: {phrase[:60]}", actor, fn) if phrase else self.data["block_phrases"]
-    def add_allow_phrase(self, phrase, actor="admin"):
-        phrase = (phrase or "").strip()[:200]
-        def fn():
-            if phrase and phrase.lower() not in [x.lower() for x in self.data["allow_phrases"]]:
-                self.data["allow_phrases"].append(phrase)
-            return self.data["allow_phrases"]
-        return self._mutate(f"allow phrase added: {phrase[:60]}", actor, fn) if phrase else self.data["allow_phrases"]
-    def set_paused(self, agent=None, paused=True, all_agents=False, actor="admin"):
+            if tenant == "default":
+                lst = self.data.setdefault(f"{kind}_phrases", [])
+            else:
+                lst = self.data.setdefault(f"{kind}_phrases_by_tenant", {}).setdefault(tenant, [])
+            if phrase.lower() not in [x.lower() for x in lst]:
+                lst.append(phrase)
+            return list(lst)
+        return self._mutate(f"{kind} phrase added ({tenant}): {phrase[:60]}", actor, fn)
+    def add_block_phrase(self, phrase, actor="admin", tenant="default"):
+        return self._add_phrase("block", phrase, actor, tenant)
+    def add_allow_phrase(self, phrase, actor="admin", tenant="default"):
+        return self._add_phrase("allow", phrase, actor, tenant)
+    def set_paused(self, agent=None, paused=True, all_agents=False, actor="admin",
+                   tenant="default"):
         def fn():
             if all_agents:
-                self.data["pause_all"] = bool(paused)
+                if tenant is None:  # owner CLI: deployment-wide kill switch
+                    self.data["pause_all"] = bool(paused)
+                else:
+                    cur = set(self.data.get("paused_tenants") or [])
+                    (cur.add if paused else cur.discard)(tenant)
+                    self.data["paused_tenants"] = sorted(cur)
             elif agent:
+                key = agent if tenant is None else f"{tenant}:{agent}"
                 cur = set(self.data.get("paused_agents") or [])
-                (cur.add if paused else cur.discard)(agent)
+                (cur.add if paused else cur.discard)(key)
                 self.data["paused_agents"] = sorted(cur)
                 for rec in (self.data.get("agents") or {}).values():
-                    if rec.get("name") == agent and rec.get("status") != "disabled":
+                    if rec.get("name") == agent and rec.get("status") != "disabled" \
+                            and (tenant is None or rec.get("tenant", "default") == tenant):
                         rec["status"] = "paused" if paused else "enabled"
                         rec["updated_at"] = int(time.time())
             return self.data
         return self._mutate("kill switch updated", actor, fn)
-    def is_paused(self, agent):
-        if bool(self.data.get("pause_all")) or agent in (self.data.get("paused_agents") or []):
+    def is_paused(self, agent, tenant="default"):
+        tenant = tenant or "default"
+        paused = self.data.get("paused_agents") or []
+        if bool(self.data.get("pause_all")) or tenant in (self.data.get("paused_tenants") or []) \
+                or agent in paused or f"{tenant}:{agent}" in paused:
+            # legacy bare names (pre-4.2.1, owner CLI) stay global;
+            # tenant-scoped entries only affect their own workspace
             return True
-        rec = self.get_agent(agent)
+        rec = self.get_agent(agent, tenant)
         return bool(rec and rec.get("status") in ("paused", "disabled"))
     # ---- agent registry
     @staticmethod
@@ -525,10 +575,10 @@ class PolicyStore:
         out = [dict(r) for r in (self.data.get("agents") or {}).values()
                if not tenant or r.get("tenant", "default") == tenant]
         return sorted(out, key=lambda r: (r.get("tenant", ""), r.get("name", "")))
-    def _validate_agent(self, name, role, permissions):
+    def _validate_agent(self, name, role, permissions, tenant="default"):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,59}", name or ""):
             raise ValueError("agent name must be 1-60 chars: letters, digits, _ . -")
-        if role not in ROLE_ACTIONS and role not in (self.data.get("custom_roles") or {}):
+        if role not in ROLE_ACTIONS and role not in self.custom_roles(tenant):
             raise ValueError(f"unknown role '{role}' (create the custom role first)")
         bad = [a for a in (permissions or []) if a not in ACTION_RISK]
         if bad: raise ValueError(f"unknown actions: {', '.join(bad)}")
@@ -538,7 +588,7 @@ class PolicyStore:
         name = str(name or "").strip(); tenant = str(tenant or "default").strip()[:60] or "default"
         permissions = list(dict.fromkeys(permissions or []))
         with self._lock:
-            self._validate_agent(name, role, permissions)
+            self._validate_agent(name, role, permissions, tenant)
             key = self._agent_key(name, tenant)
             existing = (self.data.get("agents") or {}).get(key)
             if existing and not update:
@@ -563,29 +613,36 @@ class PolicyStore:
                 raise ValueError("status must be enabled, disabled or paused")
             new_role = role or rec.get("role", "support")
             new_perms = rec.get("permissions") or [] if permissions is None else list(dict.fromkeys(permissions))
-            self._validate_agent(rec["name"], new_role, new_perms)
+            self._validate_agent(rec["name"], new_role, new_perms, rec.get("tenant", "default"))
             def fn():
                 if status is not None: rec["status"] = status
                 rec["role"] = new_role; rec["permissions"] = new_perms
                 if description is not None: rec["description"] = str(description)[:300]
                 rec["updated_at"] = int(time.time())
                 paused = set(self.data.get("paused_agents") or [])
-                if rec["status"] in ("paused", "disabled"): paused.add(rec["name"])
-                else: paused.discard(rec["name"])
+                pkey = f"{rec.get('tenant', 'default')}:{rec['name']}"
+                if rec["status"] in ("paused", "disabled"): paused.add(pkey)
+                else: paused.discard(pkey)
                 self.data["paused_agents"] = sorted(paused)
                 return dict(rec)
             return self._mutate(f"agent updated: {key} status={rec.get('status')}", actor, fn)
     # ---- custom roles / policy versions
-    def role_actions(self, role):
+    def custom_roles(self, tenant="default"):
+        tenant = tenant or "default"
+        if tenant == "default":
+            return dict(self.data.get("custom_roles") or {})
+        return dict((self.data.get("custom_roles_by_tenant") or {}).get(tenant) or {})
+    def role_actions(self, role, tenant="default"):
         if role in ROLE_ACTIONS: return set(ROLE_ACTIONS[role])
-        rec = (self.data.get("custom_roles") or {}).get(role)
+        rec = self.custom_roles(tenant).get(role)
         return set(rec.get("actions") or []) if rec else None
-    def all_role_actions(self):
+    def all_role_actions(self, tenant="default"):
         out = {r: set(a) for r, a in ROLE_ACTIONS.items()}
-        for name, rec in (self.data.get("custom_roles") or {}).items():
+        for name, rec in self.custom_roles(tenant).items():
             out[name] = set(rec.get("actions") or [])
         return out
-    def create_custom_role(self, name, actions, actor="admin", description=""):
+    def create_custom_role(self, name, actions, actor="admin", description="",
+                           tenant="default"):
         name = str(name or "").strip().lower()
         actions = list(dict.fromkeys(actions or []))
         if not re.fullmatch(r"[a-z][a-z0-9_\-]{1,30}", name):
@@ -596,20 +653,26 @@ class PolicyStore:
         if "change_permissions" in actions:
             raise ValueError("custom roles may not include change_permissions (privilege-escalation prevention)")
         if not actions: raise ValueError("custom role needs at least one action")
+        tenant = tenant or "default"
         def fn():
-            self.data.setdefault("custom_roles", {})[name] = {
-                "name": name, "actions": actions,
+            store = (self.data.setdefault("custom_roles", {}) if tenant == "default"
+                     else self.data.setdefault("custom_roles_by_tenant", {}).setdefault(tenant, {}))
+            store[name] = {
+                "name": name, "actions": actions, "tenant": tenant,
                 "description": str(description or "")[:300],
                 "created_by": str(actor)[:60], "created_at": int(time.time())}
-            return dict(self.data["custom_roles"][name])
-        return self._mutate(f"custom role created: {name}", actor, fn)
-    def delete_custom_role(self, name, actor="admin"):
+            return dict(store[name])
+        return self._mutate(f"custom role created ({tenant}): {name}", actor, fn)
+    def delete_custom_role(self, name, actor="admin", tenant="default"):
+        tenant = tenant or "default"
         with self._lock:
-            if name not in (self.data.get("custom_roles") or {}):
+            if name not in self.custom_roles(tenant):
                 raise ValueError(f"custom role '{name}' not found")
             def fn():
-                del self.data["custom_roles"][name]; return {"deleted": name}
-            return self._mutate(f"custom role deleted: {name}", actor, fn)
+                store = (self.data["custom_roles"] if tenant == "default"
+                         else self.data["custom_roles_by_tenant"][tenant])
+                del store[name]; return {"deleted": name}
+            return self._mutate(f"custom role deleted ({tenant}): {name}", actor, fn)
     def policy_versions(self):
         return [{k: v for k, v in ver.items() if k != "state"}
                 for ver in reversed(self.data.get("policy_versions") or [])]
@@ -621,30 +684,35 @@ class PolicyStore:
             state = json.loads(json.dumps(target.get("state") or {}))
             def fn():
                 for k in ("block_phrases", "allow_phrases", "paused_agents",
-                          "pause_all", "agents", "custom_roles"):
+                          "pause_all", "paused_tenants", "agents", "custom_roles",
+                          "block_phrases_by_tenant", "allow_phrases_by_tenant",
+                          "custom_roles_by_tenant"):
                     if k in state: self.data[k] = state[k]
                 return {"rolled_back_to": int(version)}
             return self._mutate(f"policy rollback to version {version}", actor, fn)
     # ---- alert acknowledgement state
-    def set_alert_state(self, alert_id, status, actor="admin", note=""):
+    def set_alert_state(self, alert_id, status, actor="admin", note="", tenant="default"):
         if status not in ("open", "acknowledged", "resolved"):
             raise ValueError("alert status must be open, acknowledged or resolved")
         alert_id = str(alert_id or "").strip()[:80]
         if not alert_id: raise ValueError("alert id required")
         with self._lock:
-            rec = (self.data.get("alerts") or {}).get(alert_id, {"id": alert_id, "history": []})
+            skey = f"{tenant or 'default'}:{alert_id}"
+            rec = (self.data.get("alerts") or {}).get(skey, {"id": alert_id, "history": []})
             rec["status"] = status; rec["updated_at"] = int(time.time())
             rec["updated_by"] = str(actor)[:60]
             rec.setdefault("history", []).append(
                 {"status": status, "actor": str(actor)[:60],
                  "note": str(note or "")[:300], "ts": int(time.time())})
             def fn():
-                self.data.setdefault("alerts", {})[alert_id] = rec; return dict(rec)
+                self.data.setdefault("alerts", {})[skey] = rec; return dict(rec)
             # alert ack is operational state, not a policy change: no version bump
             with self._lock:
                 out = fn(); self._save(); return out
-    def alert_state(self, alert_id):
-        return (self.data.get("alerts") or {}).get(alert_id) or {}
+    def alert_state(self, alert_id, tenant="default"):
+        alerts = self.data.get("alerts") or {}
+        return alerts.get(f"{tenant or 'default'}:{alert_id}") or \
+            (alerts.get(alert_id) if (tenant or "default") == "default" else None) or {}
 
     # ---- organizations / workspaces (workspace == tenant)
     @staticmethod
@@ -667,11 +735,15 @@ class PolicyStore:
             rec = {"id": org_id, "name": name, "workspaces": [workspace],
                    "created_by": str(actor)[:60], "created_at": int(time.time())}
             orgs[org_id] = rec; self._save(); return dict(rec)
-    def add_workspace(self, org_id, workspace, actor="admin", max_workspaces=None):
+    def add_workspace(self, org_id, workspace, actor="admin", max_workspaces=None,
+                      caller_tenant=None):
         workspace = self._slug(workspace, "workspace")
         with self._lock:
             org = (self.data.get("organizations") or {}).get(str(org_id or ""))
             if not org: raise ValueError(f"organization '{org_id}' not found")
+            if caller_tenant and caller_tenant not in org.get("workspaces", []) \
+                    and org.get("created_by") != actor:
+                raise ValueError(f"organization '{org_id}' not found")
             if workspace in org.get("workspaces", []):
                 raise ValueError(f"workspace '{workspace}' already in organization")
             if max_workspaces and len({w for o in (self.data.get("organizations") or {}).values()
@@ -756,19 +828,19 @@ class PolicyStore:
         return list(reversed(self.data.get("backup_history") or []))
 
 def scan(text: str, allowlist=None, block_at: int = 60, review_at: int = 25,
-         policy=None) -> ScanResult:
+         policy=None, tenant="default") -> ScanResult:
     """Full scan of untrusted content before an agent reads/acts on it."""
     text = text or ""
     findings = scan_injection(text)
     if policy is not None:
         low = normalize(text).lower()
-        for phrase in policy.data.get("block_phrases") or []:
+        for phrase in policy.phrases("block", tenant):
             if phrase.lower() in low:
                 findings.append(Finding("injection", "custom_block_phrase",
                                         "critical", SEVERITY_SCORE["critical"],
                                         f"Matches your custom block phrase: {phrase!r}"))
         # allow phrases only soften low/medium noise, never critical findings
-        if any(p.lower() in low for p in policy.data.get("allow_phrases") or []):
+        if any(p.lower() in low for p in policy.phrases("allow", tenant)):
             findings = [f for f in findings if f.severity in ("high", "critical")]
     cred_findings, step1 = scan_credentials(text)
     pii_findings, redacted = scan_pii(step1)
@@ -889,15 +961,20 @@ class IdempotencyGuard:
         raw = action + "|" + json.dumps(payload, sort_keys=True, default=str)
         return hashlib.sha256(raw.encode()).hexdigest()
 
-    def check_and_record(self, action: str, payload, key: str = None):
-        """Return (is_duplicate, key). Records the key on first sight."""
-        k = key or self.key_for(action, payload)
+    def check_and_record(self, action: str, payload, key: str = None, scope=""):
+        """Return (is_duplicate, key). Records the key on first sight.
+        Scope (tenant:actor) keeps one workspace's action from blocking
+        another workspace's identical action."""
+        k = key or self.key_for(f"{scope}|{action}", payload)
         with self._lock:
             if k in self.seen:
                 return True, k
             self.seen[k] = {"action": action, "at": int(time.time())}
             if self.store_path:
-                self.store_path.write_text(json.dumps(self.seen))
+                tmp = self.store_path.with_name(self.store_path.name + "." + secrets.token_hex(4) + ".tmp")
+                tmp.write_text(json.dumps(self.seen)); os.replace(tmp, self.store_path)
+                try: os.chmod(self.store_path, 0o600)
+                except OSError: pass
             return False, k
 
 # ---------------------------------------------------- 6. rate + cost limit
@@ -1087,9 +1164,11 @@ class ApprovalStore:
             try: self.items = json.loads(self.path.read_text())
             except (ValueError, OSError): self.items = []
     def _save(self):
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp = self.path.with_name(self.path.name + "." + secrets.token_hex(4) + ".tmp")
         tmp.write_text(json.dumps(self.items, indent=2, default=str))
         os.replace(tmp, self.path)
+        try: os.chmod(self.path, 0o600)
+        except OSError: pass
     def reload(self):
         self.items = []
         if self.path.exists():
@@ -1108,8 +1187,10 @@ class ApprovalStore:
     def create(self, role, action, payload, actor, amount=0.0, tenant="default",
                requested_by="", ttl_seconds=APPROVAL_TTL_SECONDS):
         now = int(time.time())
-        item = {"id": secrets.token_hex(6), "role": role, "action": action,
+        item = {"id": secrets.token_hex(12), "role": role, "action": action,
                 "payload": payload or {}, "actor": actor, "amount": amount,
+                "payload_hash": hashlib.sha256(json.dumps(
+                    payload or {}, sort_keys=True, default=str).encode()).hexdigest(),
                 "tenant": tenant, "requested_by": str(requested_by or "")[:60],
                 "risk": ACTION_RISK.get(action, "unknown"),
                 "status": "pending", "created_at": now,
@@ -1126,25 +1207,31 @@ class ApprovalStore:
             rows = [dict(i) for i in self.items
                     if not tenant or i.get("tenant", "default") == tenant]
             return sorted(rows, key=lambda i: -int(i.get("created_at") or 0))
-    def decide(self, approval_id, decision, edited_payload=None, decider=""):
+    def decide(self, approval_id, decision, edited_payload=None, decider="", tenant=None):
         if decision not in ("approve", "reject"):
             raise ValueError("decision must be approve or reject")
         with self._lock:
             self._expire_locked()
             for i in self.items:
-                if i["id"] == approval_id and i["status"] == "pending":
+                if i["id"] == approval_id and i["status"] == "pending" \
+                        and (tenant is None or i.get("tenant", "default") == tenant):
                     if decision == "approve" and decider and \
                             decider == i.get("requested_by"):
                         raise PermissionError(
                             "self-approval is not allowed: the user who "
                             "requested this action cannot approve it")
                     i["status"] = "approved" if decision == "approve" else "rejected"
-                    if edited_payload is not None: i["payload"] = edited_payload
+                    if edited_payload is not None:
+                        i["payload"] = edited_payload
+                        i["payload_hash"] = hashlib.sha256(json.dumps(
+                            edited_payload or {}, sort_keys=True,
+                            default=str).encode()).hexdigest()
                     i["decided_at"] = int(time.time())
                     i["decided_by"] = str(decider or "")[:60]
                     self._save(); return i
         return None
-    def consume(self, approval_id, role, action, tenant="default", amount=0.0):
+    def consume(self, approval_id, role, action, tenant="default", amount=0.0,
+                payload=None):
         """Consume an approved queue item once. It only matches the exact
         role/action/tenant it was approved for, never for a larger amount
         than the human approved, and never after expiry."""
@@ -1154,7 +1241,11 @@ class ApprovalStore:
                 if (i["id"] == approval_id and i["status"] == "approved"
                         and i["role"] == role and i["action"] == action
                         and i.get("tenant", "default") == tenant
-                        and float(amount or 0) <= float(i.get("amount") or 0)):
+                        and float(amount or 0) <= float(i.get("amount") or 0)
+                        and (not payload or not i.get("payload_hash") or
+                             hmac.compare_digest(i["payload_hash"], hashlib.sha256(
+                                 json.dumps(payload, sort_keys=True,
+                                            default=str).encode()).hexdigest()))):
                     i["status"] = "used"; i["used_at"] = int(time.time())
                     self._save(); return i
         return None
@@ -1179,7 +1270,7 @@ class AgentGuard:
             self.audit.append(event, actor, detail)
 
     def _agent_blocked(self, actor, tenant):
-        rec = self.policy.get_agent(actor, tenant) or self.policy.get_agent(actor)
+        rec = self.policy.get_agent(actor, tenant)
         return rec if rec and rec.get("status") in ("disabled", "paused") else None
     def inspect_input(self, text: str, actor: str = "agent", tenant: str = "default") -> ScanResult:
         blocked = self._agent_blocked(actor, tenant)
@@ -1188,7 +1279,7 @@ class AgentGuard:
             return ScanResult("block", 100, [Finding(
                 "injection", "agent_disabled", "critical", 65,
                 f"Agent '{actor}' is {blocked['status']} in the registry")], "")
-        result = scan(text, self.allowlist, policy=self.policy)
+        result = scan(text, self.allowlist, policy=self.policy, tenant=tenant)
         self._log("input_scan", actor,
                   {"verdict": result.verdict, "score": result.risk_score, "tenant": tenant,
                    "kinds": [f.kind for f in result.findings],
@@ -1203,7 +1294,7 @@ class AgentGuard:
             return ScanResult("block", 100, [Finding(
                 "injection", "agent_disabled", "critical", 65,
                 f"Agent '{actor}' is {blocked['status']} in the registry")], "")
-        result = scan(text, self.allowlist, policy=self.policy)
+        result = scan(text, self.allowlist, policy=self.policy, tenant=tenant)
         self._log("output_scan", actor,
                   {"verdict": result.verdict, "score": result.risk_score, "tenant": tenant,
                    "kinds": [f.kind for f in result.findings],
@@ -1221,11 +1312,21 @@ class AgentGuard:
         # approval-queue item (approval_id) that a human approved in the
         # console and that is consumed exactly once here.
         del approved_by_human
-        if self.policy.is_paused(actor):
+        if self.policy.is_paused(actor, tenant):
             self._log("agent_paused", actor, {"action": action, "tenant": tenant})
             return {"decision": "deny",
                     "reason": f"Agent '{actor}' is paused/disabled (kill switch or registry)"}
         agent_rec = self.policy.get_agent(actor, tenant)
+        if agent_rec:
+            agent_actions = self.policy.role_actions(agent_rec.get("role", ""), tenant)
+            if agent_actions is not None and action not in agent_actions:
+                self._log("action_blocked", actor,
+                          {"action": action, "role": role, "decision": "deny",
+                           "reason": "outside registered agent role",
+                           "tenant": tenant, "cost": cost})
+                return {"decision": "deny",
+                        "reason": f"Agent '{actor}' role '{agent_rec.get('role')}' "
+                                  f"may not perform '{action}'"}
         if agent_rec and agent_rec.get("permissions") and \
                 action not in agent_rec["permissions"]:
             self._log("action_blocked", actor,
@@ -1238,13 +1339,14 @@ class AgentGuard:
         approved_item = None
         if approval_id:
             approved_item = self.approvals.consume(
-                approval_id, role, action, tenant=tenant, amount=amount)
+                approval_id, role, action, tenant=tenant, amount=amount,
+                payload=payload)
             if approved_item:
                 payload = approved_item.get("payload") or payload
         gate = check_action(role, action,
                             approved_by_human=approved_item is not None,
                             amount=amount,
-                            role_actions_map=self.policy.all_role_actions())
+                            role_actions_map=self.policy.all_role_actions(tenant))
         if gate.decision != "allow":
             out = {"decision": gate.decision, "reason": gate.reason}
             if gate.decision == "needs_approval":
@@ -1255,11 +1357,11 @@ class AgentGuard:
                           {"action": action, "approval_id": item["id"], "tenant": tenant})
             self._log("action_blocked", actor, {**asdict(gate), "tenant": tenant, "cost": cost})
             return out
-        ok, why = self.limiter.check(actor, cost)
+        ok, why = self.limiter.check(f"{tenant}:{actor}", cost)
         if not ok:
             self._log("rate_limited", actor, {"action": action, "reason": why, "tenant": tenant})
             return {"decision": "deny", "reason": why}
-        duplicate, key = self.idem.check_and_record(action, payload or {})
+        duplicate, key = self.idem.check_and_record(action, payload or {}, scope=f"{tenant}:{actor}")
         if duplicate:
             self._log("duplicate_blocked", actor, {"action": action, "key": key[:12], "tenant": tenant})
             return {"decision": "deny",
@@ -1267,7 +1369,11 @@ class AgentGuard:
                     "idempotency_key": key}
         self._log("action_allowed", actor,
                   {"action": action, "role": role, "key": key[:12], "tenant": tenant, "cost": cost})
-        return {"decision": "allow", "reason": gate.reason, "idempotency_key": key}
+        out = {"decision": "allow", "reason": gate.reason, "idempotency_key": key}
+        if approved_item is not None:
+            # caller must execute THIS approved payload, not a substitute
+            out["approved_payload"] = approved_item.get("payload") or {}
+        return out
 
 
 
@@ -1276,17 +1382,23 @@ class AgentGuard:
         """Dry-run authorization (no approval created, nothing recorded as
         executed): ALLOW / REVIEW / BLOCK from identity role, agent
         registry permissions and the kill switch."""
-        if self.policy.is_paused(actor):
+        if self.policy.is_paused(actor, tenant):
             return {"decision": "BLOCK", "legacy_decision": "deny", "action": action,
                     "role": role, "risk": ACTION_RISK.get(action, "unknown"),
                     "reason": f"Agent '{actor}' is paused/disabled"}
         rec = self.policy.get_agent(actor, tenant)
+        if rec:
+            agent_actions = self.policy.role_actions(rec.get("role", ""), tenant)
+            if agent_actions is not None and action not in agent_actions:
+                return {"decision": "BLOCK", "legacy_decision": "deny", "action": action,
+                        "role": role, "risk": ACTION_RISK.get(action, "unknown"),
+                        "reason": f"Agent '{actor}' role '{rec.get('role')}' may not perform '{action}'"}
         if rec and rec.get("permissions") and action not in rec["permissions"]:
             return {"decision": "BLOCK", "legacy_decision": "deny", "action": action,
                     "role": role, "risk": ACTION_RISK.get(action, "unknown"),
                     "reason": f"Agent '{actor}' is not permitted to perform '{action}'"}
         gate = check_action(role, action, amount=amount,
-                            role_actions_map=self.policy.all_role_actions())
+                            role_actions_map=self.policy.all_role_actions(tenant))
         mapping = {"allow": "ALLOW", "needs_approval": "REVIEW", "deny": "BLOCK"}
         return {"decision": mapping[gate.decision], "legacy_decision": gate.decision,
                 "action": action, "role": role, "risk": gate.risk,
@@ -1943,7 +2055,7 @@ def build_alerts(guard, tenant=None, severity="", status="", q=""):
     alerts = []
     audit_ok, _, audit_bad = (guard.audit.verify() if guard.audit else (True, 0, None))
     if not audit_ok:
-        state = guard.policy.alert_state("audit-integrity")
+        state = guard.policy.alert_state("audit-integrity", tenant or "default")
         alerts.append({"id": "audit-integrity", "category": "audit_integrity",
                        "severity": "critical", "status": state.get("status", "open"),
                        "event": "audit_chain_broken", "outcome": "failed",
@@ -1961,7 +2073,7 @@ def build_alerts(guard, tenant=None, severity="", status="", q=""):
         category, sev = _alert_category_severity(entry)
         alert_id = (entry.get("hash") or hashlib.sha256(
             json.dumps(entry, sort_keys=True, default=str).encode()).hexdigest())[:16]
-        state = guard.policy.alert_state(alert_id)
+        state = guard.policy.alert_state(alert_id, tenant or "default")
         pub = _public_event(entry, i + 1)
         alerts.append({"id": alert_id, "category": category, "severity": sev,
                        "status": state.get("status", "open"),
@@ -2062,7 +2174,7 @@ def _dashboard_data(guard, tenant=None):
                  "actions": [{"action": act, "risk": ACTION_RISK[act],
                               "approval_required": ACTION_RISK[act] in ("high", "critical")}
                              for act in sorted(actions)]}
-                for role, actions in guard.policy.all_role_actions().items()]
+                for role, actions in guard.policy.all_role_actions(tenant or "default").items()]
     return {
         "version": VERSION, "generated_at": now,
         "audit_ok": audit_ok, "audit_entries": audit_n,
@@ -2109,13 +2221,21 @@ def _dashboard_data(guard, tenant=None):
         "approval_history": approval_history[:25],
         "scanner_history": scanner_history,
         "registered_agents": registered,
-        "custom_roles": guard.policy.data.get("custom_roles") or {},
+        "custom_roles": guard.policy.custom_roles(tenant or "default"),
         "policy_version": guard.policy.data.get("policy_version", 0),
-        "policy_versions": guard.policy.policy_versions(),
-        "backup_schedule": guard.policy.backup_schedule(),
-        "backup_history": guard.policy.backup_history()[:10],
-        "policy": {k: v for k, v in guard.policy.data.items()
-                   if k not in ("policy_versions", "alerts", "executions")},
+        "policy_versions": (guard.policy.policy_versions()
+                            if (tenant or "default") == "default" else []),
+        "backup_schedule": (guard.policy.backup_schedule()
+                            if (tenant or "default") == "default"
+                            else {"enabled": False, "interval_hours": 24}),
+        "backup_history": (guard.policy.backup_history()[:10]
+                           if (tenant or "default") == "default" else []),
+        "policy": {"block_phrases": guard.policy.phrases("block", tenant or "default"),
+                   "allow_phrases": guard.policy.phrases("allow", tenant or "default"),
+                   "paused_agents": [x for x in (guard.policy.data.get("paused_agents") or [])
+                                     if x.startswith(f"{tenant or 'default'}:")],
+                   "pause_all": bool(guard.policy.data.get("pause_all"))
+                   or (tenant or "default") in (guard.policy.data.get("paused_tenants") or [])},
         "action_risk": [{"action": a, "risk": r,
                          "approval_required": r in ("high", "critical")}
                         for a, r in sorted(ACTION_RISK.items())]}
@@ -2330,7 +2450,8 @@ def paddle_public_status(auth, tenant="default", agents_used=0):
         "subscription": ({k: sub.get(k) for k in
                           ("id", "status", "plan", "customer_id",
                            "current_period_end", "cancel_at_period_end",
-                           "tenant", "updated_at")} if sub else None),
+                           "tenant", "updated_at")}
+                         if sub and sub.get("tenant", "default") == tenant else None),
         "usage": auth.usage_status(tenant),
         "plan_status": status,
         "trial": {"state":status.get("state"),"days_remaining":status.get("trial_days_remaining",0),"start":status.get("trial_start"),"end":status.get("trial_end")},
@@ -2491,8 +2612,8 @@ def process_paddle_webhook(auth, raw_body: bytes, signature_header: str,
     custom = data.get("custom_data") or {}
     price_to_plan = {v: k for k, v in cfg["prices"].items() if v}
     def plan_from(obj):
-        if (obj.get("custom_data") or {}).get("plan") in PLAN_IDS:
-            return obj["custom_data"]["plan"]
+        # plan comes from the configured price id only; custom_data is
+        # routing metadata, never proof of what was paid for
         for item in obj.get("items") or []:
             price_id = ((item.get("price") or {}).get("id")
                         or item.get("price_id"))
@@ -2535,8 +2656,10 @@ def process_paddle_webhook(auth, raw_body: bytes, signature_header: str,
 
 
 def smtp_config():
+    try: port=int(os.environ.get("GUARD_SMTP_PORT","587") or 587)
+    except ValueError: port=587
     return {"host":os.environ.get("GUARD_SMTP_HOST","").strip(),
-            "port":int(os.environ.get("GUARD_SMTP_PORT","587") or 587),
+            "port":port,
             "user":os.environ.get("GUARD_SMTP_USER","").strip(),
             "password":os.environ.get("GUARD_SMTP_PASSWORD",""),
             "from":os.environ.get("GUARD_SMTP_FROM","").strip(),
@@ -2566,6 +2689,8 @@ class AuthStore:
         self.path = Path(path) if path else HERE / "guard_auth.json"
         self.data = {}
         self._mtime = None
+        self._corrupt = False
+        self._lock = threading.RLock()
         self._reload()
 
     def _reload(self):
@@ -2578,18 +2703,29 @@ class AuthStore:
             return
         self._mtime = mtime
         try:
-            self.data = json.loads(self.path.read_text())
-        except ValueError:
-            self.data = {}
+            loaded = json.loads(self.path.read_text())
+            if not isinstance(loaded, dict):
+                raise ValueError("auth store is not an object")
+            self.data = loaded; self._corrupt = False
+        except (ValueError, OSError):
+            # fail closed: a corrupt auth file must never drop the
+            # deployment back into first-run admin setup
+            self.data = {}; self._corrupt = True
 
     def reload(self):
         self._mtime = None
-        self.data = {}
+        self.data = {}; self._corrupt = False
         self._reload()
         return self.data
 
     def _save(self):
-        self.path.write_text(json.dumps(self.data, indent=2))
+        if getattr(self, "_corrupt", False):
+            raise ValueError("auth store file is corrupt; restore a backup "
+                             "instead of overwriting it")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + "." + secrets.token_hex(4) + ".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2))
+        os.replace(tmp, self.path)
         try:
             self._mtime = self.path.stat().st_mtime
         except OSError:
@@ -2606,7 +2742,8 @@ class AuthStore:
     @property
     def is_configured(self) -> bool:
         self._reload()
-        return bool(self.env_password or self.data.get("password") or self.data.get("users"))
+        return bool(self._corrupt or self.env_password
+                    or self.data.get("password") or self.data.get("users"))
 
     @property
     def username(self) -> str:
@@ -2763,9 +2900,11 @@ class AuthStore:
         users=self.data.get("users")
         if isinstance(users,list): return users
         return []
-    def users_public(self):
+    def users_public(self, tenant=None):
         self._reload()
-        out=[{k:v for k,v in u.items() if k not in ("password","reset","email_verify","login_otp")} for u in self._users()]
+        out=[{k:v for k,v in u.items() if k not in ("password","reset","email_verify","login_otp")}
+             for u in self._users()
+             if tenant is None or u.get("tenant","default")==tenant]
         if not out and self.data.get("password"):
             out=[{"username":self.username,"role":"admin","tenant":"default","legacy":True}]
         return out
@@ -2811,6 +2950,18 @@ class AuthStore:
         user["email_verified"]=bool(email_verified)
         users.append(user); self._save()
         return {k:v for k,v in user.items() if k!="password"}
+    def user_identity(self,username):
+        """Current identity for session revalidation (disable/role/tenant
+        changes take effect immediately, not at session expiry)."""
+        self._reload()
+        for u in self._users():
+            if u.get("username")==username:
+                if u.get("disabled"): return None
+                return {"username":username,"role":u.get("role","viewer"),
+                        "tenant":u.get("tenant","default")}
+        if username==self.username and (self.env_password or self.data.get("password")):
+            return {"username":username,"role":"admin","tenant":"default"}
+        return None
     def set_user_disabled(self,username,disabled=True):
         self._reload()
         for u in self._users():
@@ -2929,7 +3080,8 @@ class AuthStore:
         return False,"No unverified account matches that username."
     def user_email(self,username):
         for u in self._users():
-            if u.get("username")==username: return u.get("email")
+            if u.get("username")==username and u.get("email"):
+                return u.get("email")
         if username==self.username:
             return os.environ.get("GUARD_ADMIN_EMAIL","").strip().lower() or None
         return None
@@ -3149,6 +3301,11 @@ class SessionStore:
 
     def destroy(self, token):
         self._sessions.pop(token, None)
+
+    def destroy_user(self, username):
+        for tok in [t for t, s in self._sessions.items()
+                    if s.get("user") == username]:
+            self._sessions.pop(tok, None)
 
     def clear(self):
         self._sessions.clear()
@@ -3815,7 +3972,7 @@ border-bottom:1px solid rgba(126,156,214,.11)}.check p{margin:3px 0 0;color:var(
  </section>
 </main></div>
 <script>
-const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const TITLES={overview:"Overview",events:"Live Events",agents:"Agents",policies:"Policies",
  alerts:"Alerts",approvals:"Approvals",scanner:"Content Scanner",gate:"Permission Gate",
  backup:"Backup / Restore",pricing:"Pricing / Plans",audit:"Security Audit",
@@ -4768,10 +4925,30 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                     return value
             return None
 
+        def _client_ip(self):
+            # Behind Cloudflare Tunnel every request arrives from
+            # 127.0.0.1; only trust proxy headers when the operator
+            # explicitly enables it (GUARD_TRUST_PROXY=1), otherwise
+            # clients could spoof them to evade rate limits.
+            if os.environ.get("GUARD_TRUST_PROXY") == "1":
+                for hdr in ("CF-Connecting-IP", "X-Forwarded-For"):
+                    raw = (self.headers.get(hdr) or "").split(",")[0].strip()
+                    if raw and re.fullmatch(r"[0-9A-Fa-f:.]{3,45}", raw):
+                        return raw
+            return self.client_address[0] if self.client_address else "?"
+        def _session_identity(self):
+            sess = sessions.get_session(self._session_token())
+            if not sess:
+                return None
+            current = auth.user_identity(sess["username"])
+            if not current:
+                sessions.destroy(self._session_token()); return None
+            return {**current, "auth_type": "session"}
         def _user(self):
-            return sessions.get(self._session_token())
+            ident = self._session_identity()
+            return ident["username"] if ident else None
         def _identity(self):
-            return sessions.get_session(self._session_token()) or auth.api_key_identity(self.headers.get("X-API-Key"))
+            return self._session_identity() or auth.api_key_identity(self.headers.get("X-API-Key"))
         def _api_key_ok(self):
             return auth.verify_api_key(self.headers.get("X-API-Key"))
         def _require_role(self, *roles):
@@ -4780,11 +4957,23 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                 self._json(403,{"error":f"role required: {'/'.join(roles)}"})
                 return None
             return ident
+        def _require_global_admin(self):
+            """Deployment owner only (admin in default workspace).
+            A tenant admin must not backup/restore/roll back the
+            whole multi-tenant deployment."""
+            ident=self._identity()
+            if not ident or ident.get("role")!="admin" \
+                    or ident.get("tenant","default")!="default":
+                self._json(403,{"error":"deployment admin required"})
+                return None
+            return ident
 
         def _cookie(self, token, max_age):
             flags = (f"guard_session={token}; HttpOnly; SameSite=Strict; "
                      f"Path=/; Max-Age={max_age}")
-            return flags + ("; Secure" if secure_cookie else "")
+            return flags + ("; Secure" if secure_cookie or (
+                os.environ.get("GUARD_TRUST_PROXY") == "1" and
+                (self.headers.get("X-Forwarded-Proto") or "") == "https") else "")
 
         def _read_body(self, max_bytes=1_000_000):
             try: length = int(self.headers.get("Content-Length") or 0)
@@ -4823,7 +5012,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
             return None
 
         def _v1_identity(self):
-            sess = sessions.get_session(self._session_token())
+            sess = self._session_identity()
             if sess:
                 return {**sess, "auth_type": "session",
                         "scopes": list(API_SCOPES), "key_id": None}
@@ -4871,7 +5060,9 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
         def _v1_dispatch(self, method, path, query, payload, ident):
             tenant = ident.get("tenant", "default")
             role = ident.get("role", "viewer")
-            actor = str(payload.get("actor") or ident.get("agent")
+            # an agent-bound API key cannot rename itself to evade
+            # that agent's pause/permissions
+            actor = str(ident.get("agent") or payload.get("actor")
                         or ident.get("username") or "agent")[:60]
             def need_role(*roles):
                 if role not in roles:
@@ -4945,7 +5136,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                         tenant, ident.get("username")), "workspace": tenant}
                 if path == "/api/v1/usage":
                     return 200, {**auth.api_usage_summary(tenant),
-                                 "plan_status": auth.plan_status(),
+                                 "plan_status": auth.plan_status(tenant),
                                  "workspace": tenant}
                 if path == "/api/v1/developer":
                     return 200, developer_portal_data(auth, tenant)
@@ -4964,7 +5155,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                 raw = auth.create_api_key(
                     str(payload.get("name") or "api"), tenant,
                     str(payload.get("role") or "support"),
-                    allowed_roles=tuple(guard.policy.all_role_actions()),
+                    allowed_roles=tuple(guard.policy.all_role_actions(tenant)),
                     expires_days=payload.get("expires_days"),
                     scopes=payload.get("scopes"),
                     agent=payload.get("agent"))
@@ -4987,7 +5178,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                     return 200, {"revoked": key_id}
                 raw, public = auth.rotate_api_key(
                     key_id, tenant, expires_days=payload.get("expires_days"),
-                    allowed_roles=tuple(guard.policy.all_role_actions()))
+                    allowed_roles=tuple(guard.policy.all_role_actions(tenant)))
                 guard._log("api_key_rotated", ident.get("username", "admin"),
                            {"tenant": tenant,
                             "summary": f"API key {key_id} rotated"})
@@ -5109,6 +5300,8 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                                        f"for {item['action']}"})
                 return 200, item
             if path == "/api/v1/events/report":
+                if role == "viewer":
+                    raise _V1Error(403, "forbidden", "viewer role is read-only")
                 event = re.sub(r"[^a-z0-9_]+", "_",
                                str(payload.get("event") or "integration_event")
                                .lower())[:60].strip("_") or "integration_event"
@@ -5133,7 +5326,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                 rec = guard.policy.set_alert_state(
                     str(payload.get("id", "")), str(payload.get("status", "")),
                     actor=ident.get("username", "admin"),
-                    note=str(payload.get("note", "")))
+                    note=str(payload.get("note", "")), tenant=tenant)
                 guard._log("alert_updated", ident.get("username", "admin"),
                            {"tenant": tenant,
                             "summary": f"Alert {rec['id']} -> {rec['status']}"})
@@ -5144,7 +5337,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                 gate = check_action(str(payload.get("role", "")),
                                     str(payload.get("action", "")),
                                     amount=amount,
-                                    role_actions_map=guard.policy.all_role_actions())
+                                    role_actions_map=guard.policy.all_role_actions(tenant))
                 return 200, {**asdict(gate), "dry_run": True,
                              "decision": {"allow": "ALLOW",
                                           "needs_approval": "REVIEW",
@@ -5157,7 +5350,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                 if not rec:
                     raise _V1Error(404, "not_found",
                                    "agent is not registered in this workspace")
-                ok = rec.get("status") == "enabled" and not guard.policy.is_paused(name)
+                ok = rec.get("status") == "enabled" and not guard.policy.is_paused(name, tenant)
                 detail = (f"Agent {name} enabled and reachable via API"
                           if ok else f"Agent {name} is {rec.get('status')}")
                 state = guard.policy.record_integration_test(name, tenant, ok, detail)
@@ -5183,8 +5376,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
             if path == "/api/v1/organizations":
                 need_role("admin")
                 rec = guard.policy.create_organization(
-                    str(payload.get("name", "")),
-                    str(payload.get("workspace") or tenant),
+                    str(payload.get("name", "")), tenant,
                     actor=ident.get("username", "admin"),
                     max_workspaces=plan_limits(auth.plan)["tenants"])
                 guard._log("organization_created",
@@ -5198,7 +5390,8 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                     str(payload.get("organization_id") or payload.get("id") or ""),
                     str(payload.get("workspace", "")),
                     actor=ident.get("username", "admin"),
-                    max_workspaces=plan_limits(auth.plan)["tenants"])
+                    max_workspaces=plan_limits(auth.plan)["tenants"],
+                    caller_tenant=tenant)
                 guard._log("organization_created",
                            ident.get("username", "admin"),
                            {"tenant": tenant,
@@ -5219,6 +5412,9 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                                     "only on verified webhook"})
                         return 201, out
                     sub = (auth.billing_state().get("subscription") or {})
+                    if sub.get("tenant", "default") != tenant:
+                        raise _V1Error(404, "not_found",
+                                       "no subscription for this workspace")
                     return 201, create_paddle_portal_session(
                         sub.get("customer_id"), sub.get("id"))
                 except BillingNotConfigured as exc:
@@ -5246,7 +5442,7 @@ def _make_server(port: int, guard=None, auth=None, host: str = "127.0.0.1",
                                {"X-Request-Id": request_id})
                     return True
                 ident = self._v1_identity()
-                ip = self.client_address[0] if self.client_address else "?"
+                ip = self._client_ip()
                 limit_actor = (f"{ident.get('tenant')}:{ident.get('username')}"
                                if ident else f"anon:{ip}")
                 ok, why = api_limiter.check(limit_actor)
@@ -5390,31 +5586,6 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
             user = self._user()
             if path == "/health":
                 return self._json(200, {"ok": True, "version": VERSION})
-            if path in ("/verify-login","/resend-login-code"):
-                body=self._read_body()
-                if body is None: return
-                form=parse_qs(body.decode(errors="replace"))
-                def _g(n): return (form.get(n) or [""])[0]
-                pend=pending_logins.get(_g("token"))
-                if not pend or pend["expires"]<time.time():
-                    pending_logins.pop(_g("token"),None)
-                    return self._send(400,_login_html("Login code session expired. Log in again."),"text/html; charset=utf-8")
-                ident=pend["ident"]
-                if path=="/resend-login-code":
-                    if time.time()-pend["last"]<60 or pend["resends"]>=3:
-                        return self._send(429,_login_otp_html(_g("token"),ident["username"],error="Resend limit: wait a minute, max 3 resends."),"text/html; charset=utf-8")
-                    try: auth.issue_login_code(ident["username"])
-                    except Exception:
-                        return self._send(502,_login_otp_html(_g("token"),ident["username"],error="Could not send email."),"text/html; charset=utf-8")
-                    pend["resends"]+=1; pend["last"]=time.time(); pend["expires"]=time.time()+600
-                    return self._send(200,_login_otp_html(_g("token"),ident["username"],notice="New code sent."),"text/html; charset=utf-8")
-                if not auth.verify_login_code(ident["username"],_g("code")):
-                    limiter.record_failure(ip)
-                    return self._send(401,_login_otp_html(_g("token"),ident["username"],error="Code is invalid or expired."),"text/html; charset=utf-8")
-                pending_logins.pop(_g("token"),None)
-                token=sessions.create(ident["username"],ident["role"],ident["tenant"])
-                guard._log("login",ident["username"],{"tenant":ident["tenant"],"role":ident["role"],"otp":True})
-                return self._redirect("/",{"Set-Cookie":self._cookie(token,sessions.ttl)})
             if path == "/login":
                 if user:
                     return self._redirect("/")
@@ -5539,11 +5710,16 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                             {"Content-Disposition":"attachment; filename=agentshield-report.html"})
                     return self._json(200,report,{"Content-Disposition":"attachment; filename=agentshield-report.json"})
                 if path == "/api/users":
-                    if not self._require_role("admin"): return
-                    return self._json(200,{"users":auth.users_public()})
+                    ident=self._require_role("admin")
+                    if not ident: return
+                    return self._json(200,{"users":auth.users_public(
+                        None if ident.get("tenant","default")=="default"
+                        else ident.get("tenant"))})
                 if path == "/api/security-audit":
+                    if not self._require_role("operator","admin"): return
                     return self._json(200, security_audit(guard, auth, host))
                 if path == "/api/backup/info":
+                    if not self._require_global_admin(): return
                     base, fmap = self._backup_map()
                     info = backup_info(base, fmap)
                     info["schedule"] = guard.policy.backup_schedule()
@@ -5567,7 +5743,32 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
             if self._v1_handle("POST"):
                 return
             path = urlparse(self.path).path
-            ip = self.client_address[0] if self.client_address else "?"
+            ip = self._client_ip()
+            if path in ("/verify-login","/resend-login-code"):
+                body=self._read_body()
+                if body is None: return
+                form=parse_qs(body.decode(errors="replace"))
+                def _g(n): return (form.get(n) or [""])[0]
+                pend=pending_logins.get(_g("token"))
+                if not pend or pend["expires"]<time.time():
+                    pending_logins.pop(_g("token"),None)
+                    return self._send(400,_login_html("Login code session expired. Log in again."),"text/html; charset=utf-8")
+                ident=pend["ident"]
+                if path=="/resend-login-code":
+                    if time.time()-pend["last"]<60 or pend["resends"]>=3:
+                        return self._send(429,_login_otp_html(_g("token"),ident["username"],error="Resend limit: wait a minute, max 3 resends."),"text/html; charset=utf-8")
+                    try: auth.issue_login_code(ident["username"])
+                    except Exception:
+                        return self._send(502,_login_otp_html(_g("token"),ident["username"],error="Could not send email."),"text/html; charset=utf-8")
+                    pend["resends"]+=1; pend["last"]=time.time(); pend["expires"]=time.time()+600
+                    return self._send(200,_login_otp_html(_g("token"),ident["username"],notice="New code sent."),"text/html; charset=utf-8")
+                if not auth.verify_login_code(ident["username"],_g("code")):
+                    limiter.record_failure(ip)
+                    return self._send(401,_login_otp_html(_g("token"),ident["username"],error="Code is invalid or expired."),"text/html; charset=utf-8")
+                pending_logins.pop(_g("token"),None)
+                token=sessions.create(ident["username"],ident["role"],ident["tenant"])
+                guard._log("login",ident["username"],{"tenant":ident["tenant"],"role":ident["role"],"otp":True})
+                return self._redirect("/",{"Set-Cookie":self._cookie(token,sessions.ttl)})
             if path == "/logout":
                 user = self._user()
                 sessions.destroy(self._session_token())
@@ -5706,8 +5907,9 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                     return self._json(403, {"error": "API key scope is scan/action/tool-call only"})
                 if path in ("/api/backup/create", "/api/backup/verify",
                             "/api/backup/restore"):
-                    # login-only: API keys are already scope-blocked above
-                    if not self._require_role("admin"): return
+                    # login-only + deployment owner: backup contains
+                    # every tenant's auth hashes and audit history
+                    if not self._require_global_admin(): return
                     base, fmap = self._backup_map()
                     user = self._user()
                     if path == "/api/backup/create":
@@ -5786,6 +5988,8 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                 if not ident:
                     return self._json(401, {"error": "login or API key required"})
                 tenant = ident.get("tenant","default")
+                if ident.get("agent"):
+                    actor = str(ident["agent"])[:60]
                 if path in ("/api/billing/checkout", "/api/billing/portal"):
                     if not self._require_role("admin"): return
                     try:
@@ -5800,6 +6004,8 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                                         f"{out['plan']} ({out['environment']})"})
                             return self._json(201, out)
                         sub = (auth.billing_state().get("subscription") or {})
+                        if sub.get("tenant", "default") != tenant:
+                            return self._json(404, {"error": "no subscription for this workspace"})
                         return self._json(201, create_paddle_portal_session(
                             sub.get("customer_id"), sub.get("id")))
                     except BillingNotConfigured as exc:
@@ -5820,16 +6026,21 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                             "/api/agents/register","/api/agents/update",
                             "/api/alerts/update","/api/policies/test"):
                     if not self._require_role("operator","admin"): return
-                if path in ("/api/policies/role","/api/policies/rollback",
-                            "/api/backup/schedule"):
+                if path in ("/api/policies/rollback","/api/backup/schedule"):
+                    if not self._require_global_admin(): return
+                if path == "/api/policies/role":
                     if not self._require_role("admin"): return
                 if path == "/api/users":
                     if not self._require_role("admin"): return
                     try:
+                        # tenant admin creates users only in own workspace;
+                        # only deployment admin may target another tenant
+                        target_tenant = (str(payload.get("tenant",tenant))
+                                         if tenant=="default" else tenant)
                         created=auth.create_user(str(payload.get("username","")),
                             str(payload.get("password","")),str(payload.get("role","viewer")),
-                            str(payload.get("tenant",tenant)),
-                            allowed_roles=tuple(guard.policy.all_role_actions()))
+                            target_tenant,
+                            allowed_roles=tuple(guard.policy.all_role_actions(target_tenant)))
                     except ValueError as exc:
                         return self._json(400,{"error":str(exc)})
                     guard._log("user_created",ident.get("username","admin"),
@@ -5871,7 +6082,7 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                         rec=guard.policy.set_alert_state(
                             str(payload.get("id","")), str(payload.get("status","")),
                             actor=ident.get("username","admin"),
-                            note=str(payload.get("note","")))
+                            note=str(payload.get("note","")), tenant=tenant)
                     except ValueError as exc:
                         return self._json(400,{"error":str(exc)})
                     guard._log("alert_updated", ident.get("username","admin"),
@@ -5881,12 +6092,14 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                     try:
                         if payload.get("delete"):
                             rec=guard.policy.delete_custom_role(
-                                str(payload.get("name","")), actor=ident.get("username","admin"))
+                                str(payload.get("name","")), actor=ident.get("username","admin"),
+                                tenant=tenant)
                         else:
                             rec=guard.policy.create_custom_role(
                                 str(payload.get("name","")), payload.get("actions") or [],
                                 actor=ident.get("username","admin"),
-                                description=str(payload.get("description","")))
+                                description=str(payload.get("description","")),
+                                tenant=tenant)
                     except ValueError as exc:
                         return self._json(400,{"error":str(exc)})
                     guard._log("policy_changed", ident.get("username","admin"),
@@ -5909,7 +6122,7 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                         return self._json(400,{"error":"amount must be a number"})
                     gate=check_action(str(payload.get("role","")), str(payload.get("action","")),
                                       amount=amount,
-                                      role_actions_map=guard.policy.all_role_actions())
+                                      role_actions_map=guard.policy.all_role_actions(tenant))
                     return self._json(200, {**asdict(gate), "dry_run": True})
                 if path == "/api/backup/schedule":
                     try:
@@ -5938,7 +6151,7 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                             str(payload.get("id", "")),
                             str(payload.get("decision", "")),
                             payload.get("edited_payload"),
-                            decider=ident.get("username",""))
+                            decider=ident.get("username",""), tenant=tenant)
                     except PermissionError as exc:
                         return self._json(403, {"error": str(exc)})
                     except ValueError as exc:
@@ -5949,19 +6162,22 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
                                {"summary": f"Approval {item['id']} {item['status']} for {item['action']}"})
                     return self._json(200, item)
                 if path == "/api/agents/pause":
-                    data = guard.policy.set_paused(
+                    guard.policy.set_paused(
                         str(payload.get("agent") or "")[:60] or None,
                         bool(payload.get("paused", True)),
                         bool(payload.get("all_agents")),
-                        actor=ident.get("username","admin"))
+                        actor=ident.get("username","admin"), tenant=tenant)
                     guard._log("agent_pause_changed", self._user() or "admin",
-                               {"summary": f"Kill switch updated: {data}"})
-                    return self._json(200, data)
+                               {"tenant": tenant,
+                                "summary": "Kill switch updated for workspace"})
+                    return self._json(200, {"ok": True, "workspace": tenant,
+                                            "paused": bool(payload.get("paused", True)),
+                                            "all_agents": bool(payload.get("all_agents"))})
                 if path == "/api/policy/phrase":
                     if payload.get("kind") == "allow":
-                        out = guard.policy.add_allow_phrase(str(payload.get("phrase", "")), actor=ident.get("username","admin"))
+                        out = guard.policy.add_allow_phrase(str(payload.get("phrase", "")), actor=ident.get("username","admin"), tenant=tenant)
                     else:
-                        out = guard.policy.add_block_phrase(str(payload.get("phrase", "")), actor=ident.get("username","admin"))
+                        out = guard.policy.add_block_phrase(str(payload.get("phrase", "")), actor=ident.get("username","admin"), tenant=tenant)
                     guard._log("policy_changed", self._user() or "admin",
                                {"summary": "Custom policy phrase updated"})
                     return self._json(200, {"phrases": out})
@@ -5992,8 +6208,9 @@ else {{ document.body.innerHTML = "<p>No transaction id. Start checkout from the
     return ThreadingHTTPServer((host, port), Handler)
 
 def _serve(port: int):
-    server = _make_server(port)
-    print(f"AgentShield console: http://127.0.0.1:{port}")
+    host = os.environ.get("HOST", "127.0.0.1")
+    server = _make_server(port, host=host)
+    print(f"AgentShield console: http://{host}:{port}")
     print("First run asks you to create the admin password. "
           "Pricing: /pricing")
     server.serve_forever()
@@ -6026,7 +6243,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("sign-webhook")
     p.add_argument("--secret", required=True); p.add_argument("--body", required=True)
     p = sub.add_parser("verify-audit"); p.add_argument("path")
-    p = sub.add_parser("serve"); p.add_argument("--port", type=int, default=8765)
+    p = sub.add_parser("serve"); p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))
     p = sub.add_parser("set-password")
     p.add_argument("--username", default="admin")
     p = sub.add_parser("set-plan"); p.add_argument("plan", choices=PLAN_IDS); p.add_argument("--days",type=int,default=30)
@@ -6119,7 +6336,7 @@ def main(argv=None) -> int:
             if args.op=="add":
                 pw=getpass.getpass("New user password (min 10 chars): ")
                 if pw!=getpass.getpass("Confirm password: "): print("Passwords do not match."); return 2
-                print(json.dumps(auth.create_user(args.username,pw,args.role,args.tenant,allowed_roles=tuple(PolicyStore().all_role_actions())),indent=2))
+                print(json.dumps(auth.create_user(args.username,pw,args.role,args.tenant,allowed_roles=tuple(PolicyStore().all_role_actions(args.tenant))),indent=2))
             elif args.op=="list": print(json.dumps(auth.users_public(),indent=2))
             else: print("Done." if auth.set_user_disabled(args.username,args.op=="disable") else "User not found.")
         except ValueError as exc: print(exc); return 2
@@ -6182,7 +6399,7 @@ def main(argv=None) -> int:
             print(exc); return 2
         return 0
     if args.cmd == "pause":
-        data = PolicyStore().set_paused(args.agent or None, not args.resume, args.all)
+        data = PolicyStore().set_paused(args.agent or None, not args.resume, args.all, tenant=None)
         print(json.dumps(data, indent=2)); return 0
     if args.cmd == "approvals":
         print(json.dumps(ApprovalStore().pending(), indent=2, default=str)); return 0

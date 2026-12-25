@@ -160,7 +160,7 @@ policy, alerts and a searchable event log in one place):
   verify/restore with a pre-restore safety backup, scheduled backups and
   backup history; login-only
 - **Integrations** — connected agents, API-key management (create/rotate/revoke, scopes, expiry), integration test/disconnect, organizations & workspaces, real usage/latency
-- **Developer Portal** — Universal API v1 endpoint reference, error codes, live usage
+- **Developer Portal** — Universal API v1 endpoint reference, error codes, Python + JS/TS SDK install/quick-start, live usage
 - **Pricing / Plans + Billing** — Free $0 / Pro $29 / Agency $99 / Enterprise custom cards, Paddle checkout buttons when configured (disabled with a clear not-configured notice otherwise), subscription status, usage vs plan limits, customer-portal link
 - **Security Audit** — the tool checking its own auth, headers, audit chain
   and detection probes, scored out of 100
@@ -324,25 +324,32 @@ multi-tenant billing refactor.
   (`@agentshield/sdk`, zero deps, types, examples + 6 Node tests)
 - `.env.example` — Paddle/Enterprise env placeholders only; never commit
   a real `.env`
-- `test_guard.py` — 108 automated tests: detection rules (prompt injection,
-  PII, secrets, homoglyph/zero-width, encoded payloads, markdown-image
-  exfiltration), roles/approvals/idempotency/budgets, audit-chain tamper
-  detection, console auth + CSRF + lockout + CSP, multi-user RBAC + invites +
-  2FA setup, password reset, universal API + tenancy isolation + plan limits,
-  Paddle webhook signature + plan mapping, API-key scopes + rotation, webhook
-  subscriptions, guardrail policies (allow/deny phrases, tool-call screening,
-  rate limits, DLP, kill switch, rollback, anomaly alerts), account
-  export/deletion, email verification, security headers, backup/restore,
-  data-retention purge, alert center, audit-log viewer/export, the policy
-  studio + versioning/rollback, billing portal/upgrade/downgrade/cancel flows,
-  invoice history, compliance exports (CSV/JSON/SIEM) + SOC 2 evidence pack,
-  white-label branding, developer portal + OpenAPI, and the Python SDK +
-  JS/TS SDK live round-trips against a running console
-- `guard_auth.json` / `guard_state.json` / `audit.log.jsonl` — created on
-  first run (owner-only permissions where the OS supports it)
-- `backups/` — in-console backups, created on demand (owner-only
-  permissions where the OS supports it)
-- `portfolio.md` — portfolio write-up
+- `test_guard.py` — 113 automated tests (injection, redaction, credentials,
+  URLs, permission gate, idempotency, rate/cost limits, audit chain,
+  webhook signatures, full flow, dashboard data, password hashing, plans,
+  sessions, login lockout, security audit, approval queue, kill switch,
+  API keys, tool-call screening, concurrent audit appends, live
+  login/API-key server tests, and backup/restore: encrypted round-trip,
+  tamper/zip-slip rejection, broken-audit refusal, login-only restore,
+  role-spoofing/approval-flag bypass regression, and Live Events:
+  outcome/date/search filtering, pagination, detail inspection,
+  CSV/JSON export, hash-chain tamper alert, failed-login alert,
+  identifier masking and secret-free audit storage, plus master-upgrade
+  tests: agent registry/permissions/disable, custom roles, policy
+  version/rollback, approval expiry/self-approval, alert severity/
+  acknowledge/resolve, overview risk/scanner history, scheduled backup
+  due/history, live HTTP route/RBAC checks, Universal API v1 end-to-end
+  (auth/scopes/key rotate-revoke-expiry, ALLOW/REVIEW/BLOCK, approval +
+  execution-grant replay block, tenant isolation, rate limit,
+  integrations/developer/usage, Python + JS SDKs against the live
+  server), and Paddle Billing (plans/limits, not-configured state,
+  mocked sandbox checkout, signed webhook activation/duplicate/cancel/
+  upgrade, unauthorized webhook, agent + usage limit enforcement)
+- `guard_auth.json` — created on first run: admin username, PBKDF2 password
+  hash and current plan (never the plain password). Do not share this file
+- `backups/` — created by backup/restore: backup zips and pre-restore
+  safety backups (owner-only permissions where the OS supports it)
+- `portfolio.md` — ready-to-paste portfolio description
 - `test-output.txt` — recorded test run
 
 ## Configuration, deployment, privacy
